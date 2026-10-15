@@ -44,6 +44,45 @@ def generate(upstream):
     module.append('}\n')
     (ROOT / 'src/spirv.cppm').write_text(''.join(module))
 
+    # Id positions count encoded operand words, excluding the instruction header.
+    result_rows = []
+    seen_results = set()
+    for inst in sorted(grammar['instructions'], key=lambda item: item['opcode']):
+        if inst['opcode'] in seen_results:
+            continue
+        seen_results.add(inst['opcode'])
+        positions = {'IdResult': 0xffffffff, 'IdResultType': 0xffffffff}
+        fixed_prefix = True
+        for index, operand in enumerate(inst.get('operands', [])):
+            kind = operand['kind']
+            if kind in positions:
+                if not fixed_prefix or operand.get('quantifier'):
+                    raise ValueError(f"non-fixed result position in {inst['opname']}")
+                positions[kind] = index
+            fixed_prefix &= (kind.startswith('Id') and not operand.get('quantifier'))
+        result_rows.append((inst['opcode'], positions['IdResult'], positions['IdResultType']))
+    info = [NOTICE,
+            '// Copyright 2014-2024 The Khronos Group Inc. SPDX-License-Identifier: MIT\n',
+            'export module spirvto:instructions;\nexport import :spirv;\n',
+            'export namespace spirvto {\n',
+            'inline constexpr unsigned absent_operand = 0xffffffffu;\n',
+            'struct InstructionInfo { spv::Op opcode; unsigned result, result_type; };\n',
+            'inline constexpr InstructionInfo instruction_infos[] = {\n']
+    info.extend(f'    {{static_cast<spv::Op>({op}u), {result}u, {type_}u}},\n'
+                for op, result, type_ in result_rows)
+    info.extend(['};\n',
+        'constexpr auto instruction_info(spv::Op opcode) -> const InstructionInfo* {\n',
+        '    unsigned low = 0, high = sizeof(instruction_infos) / sizeof(InstructionInfo);\n',
+        '    const auto count = high;\n',
+        '    while (low < high) {\n',
+        '        auto middle = low + (high - low) / 2;\n',
+        '        if (unsigned(instruction_infos[middle].opcode) < unsigned(opcode)) low = middle + 1;\n',
+        '        else high = middle;\n',
+        '    }\n',
+        '    return low < count && instruction_infos[low].opcode == opcode ? &instruction_infos[low] : nullptr;\n',
+        '}\n}\n'])
+    (ROOT / 'src/instructions.cppm').write_text(''.join(info))
+
     operands, enumerants, instructions = [], [], []
     def sequence(items):
         offset = len(operands)

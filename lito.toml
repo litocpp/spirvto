@@ -17,3 +17,7 @@ rstd-test = { version = "0.1.5" }
 [[test]]
 name = "spirvto-tests"
 sources = ["tests/main.cpp", "tests/reflect.cpp"]
+
+[[test]]
+name = "spirvto-builder-tests"
+sources = ["tests/main.cpp", "tests/builder.cpp"]
