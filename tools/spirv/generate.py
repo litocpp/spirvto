@@ -17,6 +17,12 @@ def generate(upstream):
     if hashlib.sha256(source.read_bytes()).hexdigest() != PIN['sha256']:
         raise ValueError('upstream grammar checksum mismatch')
     grammar = json.loads(source.read_text())
+    extensions = []
+    for extension in PIN.get('extensions', []):
+        raw = (upstream / extension['grammar']).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != extension['sha256']:
+            raise ValueError('extension grammar checksum mismatch')
+        extensions.append((extension['name'], json.loads(raw)))
     kinds = grammar['operand_kinds']
     indices = {kind['kind']: index for index, kind in enumerate(kinds)}
     module = [NOTICE, '// Copyright 2014-2024 The Khronos Group Inc. SPDX-License-Identifier: MIT\n',
@@ -43,6 +49,18 @@ def generate(upstream):
                                 for e in kind['enumerants']])
     module.append('}\n')
     (ROOT / 'src/spirv.cppm').write_text(''.join(module))
+    for name, extension in extensions:
+        generated = [NOTICE,
+            '// Copyright 2014-2024 The Khronos Group Inc. SPDX-License-Identifier: MIT\n',
+            f'export module spirvto:{name};\n',
+            f'export namespace spirvto::{name} {{\n',
+            f'inline constexpr unsigned Version = {extension["version"]}u;\n',
+            'enum class Op : unsigned {\n']
+        generated.extend(f'    {item["opname"]} = {item["opcode"]}u,\n'
+                         for item in extension['instructions'])
+        generated.append('};\n}\n')
+        (ROOT / f'src/{name}.cppm').write_text(''.join(generated))
+
 
     # Id positions count encoded operand words, excluding the instruction header.
     result_rows = []

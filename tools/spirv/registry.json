@@ -2,5 +2,12 @@
   "repository": "https://github.com/KhronosGroup/SPIRV-Headers.git",
   "commit": "cb42dec3830d3ac67fa449ecdc0c0f73d5e74498",
   "grammar": "include/spirv/unified1/spirv.core.grammar.json",
-  "sha256": "ea9d523b3d4fe5c0e61b29c5bbce23a4d2c3c9a25c57e83e3a3455067d74bafd"
+  "sha256": "ea9d523b3d4fe5c0e61b29c5bbce23a4d2c3c9a25c57e83e3a3455067d74bafd",
+  "extensions": [
+    {
+      "name": "glsl450",
+      "grammar": "include/spirv/unified1/extinst.glsl.std.450.grammar.json",
+      "sha256": "5d72e48247569f9b77a17a849db624350abc9d26f7f72b153bbcf15c37238239"
+    }
+  ]
 }
