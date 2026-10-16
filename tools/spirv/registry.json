@@ -8,6 +8,11 @@
       "name": "glsl450",
       "grammar": "include/spirv/unified1/extinst.glsl.std.450.grammar.json",
       "sha256": "5d72e48247569f9b77a17a849db624350abc9d26f7f72b153bbcf15c37238239"
+    },
+    {
+      "name": "opencl100",
+      "grammar": "include/spirv/unified1/extinst.opencl.std.100.grammar.json",
+      "sha256": "44b752999f78f8161ee52a9d305b14576ad7ed0a81a10d28870b7cd0ba5788a4"
     }
   ]
 }
