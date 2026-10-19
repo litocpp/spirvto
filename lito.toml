@@ -1,6 +1,6 @@
 [package]
 name = "spirvto"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT OR Apache-2.0"
 
 [lib]
@@ -9,10 +9,10 @@ module = "spirvto"
 archive = "spirvto"
 
 [dependencies]
-rstd-std = { version = "0.1.5", pub = true }
+rstd-std = { version = "0.1.9", pub = true }
 
 [dev-dependencies]
-rstd-test = { version = "0.1.5" }
+rstd-test = { version = "0.1.9" }
 
 [[test]]
 name = "spirvto-tests"

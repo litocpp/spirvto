@@ -1,2 +1,11 @@
+<release version="0.1.1" date="2026-10-20">
+  <description>
+    <ul>
+      <li>Add Builder and grammar-generated InstructionInfo.</li>
+      <li>Add GLSL450 and OpenCL100 instruction interfaces.</li>
+      <li>Update rstd to 0.1.9 and CI.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.0" date="2026-09-29">
 </release>
