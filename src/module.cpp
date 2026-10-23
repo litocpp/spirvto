@@ -2,35 +2,12 @@ module spirvto;
 import :grammar;
 import :module.cfg;
 import :module.edit;
+import :module.metadata;
 import rstd;
 
 using namespace rstd::prelude;
 using namespace spirvto;
 using spv::Op;
-
-static auto annotation_user(const Instruction &i) -> bool {
-  switch (i.op) {
-  case Op::Name:
-  case Op::MemberName:
-  case Op::Line:
-  case Op::Source:
-  case Op::Decorate:
-  case Op::MemberDecorate:
-  case Op::GroupDecorate:
-  case Op::GroupMemberDecorate:
-  case Op::DecorateId:
-  case Op::DecorateString:
-  case Op::MemberDecorateString:
-  case Op::EntryPoint:
-  case Op::ExecutionMode:
-  case Op::ExecutionModeId:
-  case Op::ExtInst:
-  case Op::ExtInstWithForwardRefsKHR:
-    return true;
-  default:
-    return false;
-  }
-}
 
 namespace spirvto {
 class ModuleParser {
@@ -69,8 +46,11 @@ class ModuleParser {
         if (!byte) {
           if (shift < 24 && (part >> (shift + 8)))
             return fail(ErrorKind::InvalidString, i.offset + cursor - 1);
-          if (String::from_utf8(rstd::move(bytes)).is_err())
+          auto text = String::from_utf8(rstd::move(bytes));
+          if (text.is_err())
             return fail(ErrorKind::InvalidString, i.offset + cursor - 1);
+          if (i.op == Op::ExtInstImport)
+            module_.record_extended_set(i.result, text->as_str());
           return true;
         }
         bytes.push(u8(byte));
@@ -170,6 +150,7 @@ class ModuleParser {
   }
   auto index() -> bool {
     module_.definitions_ = {};
+    module_.extended_sets_ = {};
     module_.uses_ = {};
     module_.use_slots_ = {};
     module_.annotation_uses_ = {};
@@ -258,6 +239,11 @@ class ModuleParser {
       }
       if (cursor != i.count)
         return fail(ErrorKind::InvalidOperand, i.offset + cursor);
+    }
+    for (const auto handle : module_.order_) {
+      auto &i = module_.instructions_[handle];
+      if (i.erased)
+        continue;
       for (usize p{}; p < i.ids.len(); ++p) {
         const auto definition = module_.definition_index(i.ids[p]);
         if (definition.is_none())
@@ -265,7 +251,7 @@ class ModuleParser {
         auto &uses = module_.uses_[*definition];
         module_.use_slots_[handle].push(uses.len());
         uses.push(Use{handle, i.id_operands[p]});
-        if (annotation_user(i))
+        if (module_.is_annotation(handle))
           ++module_.annotation_uses_[*definition];
       }
     }
@@ -361,16 +347,12 @@ auto Module::has_annotations(Word id) const -> bool {
   const auto index = definition_index(id);
   return index.is_some() && annotation_uses_[*index] != usize(0);
 }
-auto Module::is_annotation(usize handle) const -> bool {
-  const auto *i = instruction(handle);
-  return i && annotation_user(*i);
-}
 void Module::detach_use(usize handle, usize operand) {
   auto &i = instructions_[handle];
   const auto definition = definition_index(i.ids[operand]);
   auto &uses = uses_[*definition];
   const usize slot = use_slots_[handle][operand];
-  if (annotation_user(i))
+  if (is_annotation(handle))
     --annotation_uses_[*definition];
   auto last = uses.pop().unwrap();
   if (slot < uses.len()) {

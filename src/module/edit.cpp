@@ -87,6 +87,45 @@ auto ModuleEdit::erase(usize handle) -> Result<bool, Error> {
   edits_.push(Edit{Kind::Erase, handle, {}, {}});
   return Ok(true);
 }
+auto ModuleEdit::erase_result(usize handle) -> Result<bool, Error> {
+  if (!valid_handle(handle))
+    return Err(Error{ErrorKind::InvalidRewrite, 0});
+  const auto *i = module_->instruction(handle);
+  if (!i || !i->result || !i->type)
+    return Err(Error{ErrorKind::InvalidRewrite, i ? i->offset : 0});
+  auto metadata = module_->result_metadata(i->result);
+  if (!metadata.semantic_uses.is_empty() || !metadata.pinned_uses.is_empty())
+    return Err(Error{ErrorKind::ReferencedId, i->offset});
+  for (const auto name : metadata.names)
+    edits_.push(Edit{Kind::Erase, name, {}, {}});
+  for (const auto &decoration : metadata.decorations)
+    edits_.push(Edit{Kind::Erase, decoration.instruction, {}, {}});
+  edits_.push(Edit{Kind::Erase, handle, {}, {}});
+  return Ok(true);
+}
+auto ModuleEdit::replace_result(usize handle, Word replacement)
+    -> Result<bool, Error> {
+  if (!valid_handle(handle))
+    return Err(Error{ErrorKind::InvalidRewrite, 0});
+  const auto *i = module_->instruction(handle);
+  const auto *target = module_->definition(replacement);
+  if (!i || !i->result || !i->type || !target || i->type != target->type ||
+      !module_->same_result_metadata(i->result, replacement))
+    return Err(Error{ErrorKind::InvalidRewrite, i ? i->offset : 0});
+  if (i->result == replacement)
+    return Ok(false);
+  for (const auto operand : target->ids)
+    if (operand == i->result)
+      return Err(Error{ErrorKind::InvalidRewrite, i->offset});
+  auto metadata = module_->result_metadata(i->result);
+  for (const auto name : metadata.names)
+    edits_.push(Edit{Kind::Erase, name, {}, {}});
+  for (const auto &decoration : metadata.decorations)
+    edits_.push(Edit{Kind::Erase, decoration.instruction, {}, {}});
+  edits_.push(Edit{Kind::Erase, handle, {}, {}});
+  replacements_.push(IdReplacement{i->result, replacement});
+  return Ok(true);
+}
 auto ModuleEdit::insert_before(usize anchor, InstructionData data)
     -> Result<usize, Error> {
   if (!valid_handle(anchor))

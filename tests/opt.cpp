@@ -16,6 +16,7 @@ static auto local_optimize(Module &module) {
   spirvto::OptimizationOptions options;
   options.control_flow = false;
   options.inline_functions = false;
+  options.global_cse = false;
   return spirvto::optimize(module, options);
 }
 

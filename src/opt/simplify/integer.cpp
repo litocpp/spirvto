@@ -1,9 +1,10 @@
 module;
 #include <rstd/macro.hpp>
 module spirvto;
+import :builder;
 import :opt.support;
 import :opt.semantics;
-import :opt.integer;
+import :opt.simplify.integer;
 import rstd;
 
 using namespace rstd::prelude;
@@ -243,6 +244,36 @@ auto fold_integer(Module &module, const Instruction &instruction)
     if ((bits == integer_mask(shape->width) && op == Op::BitwiseOr) ||
         (bits == 1 && op == Op::LogicalOr))
       return folded_constant(module, type, *shape, bits);
+  }
+  return Ok(None());
+}
+
+auto rewrite_integer(Module &module, const Instruction &instruction)
+    -> Result<Option<InstructionData>, Error> {
+  if (instruction.op != Op::IMul || instruction.count != 5)
+    return Ok(None());
+  auto shape = integer_shape(module, instruction.type);
+  if (shape.is_none() || shape->boolean || shape->width != 32)
+    return Ok(None());
+  for (Word position = 3; position <= 4; ++position) {
+    auto *constant = module.definition(instruction.value(position));
+    auto *other = module.definition(instruction.value(7 - position));
+    if (!constant || constant->op != Op::Constant || !other ||
+        other->op == Op::Undef || other->type != instruction.type ||
+        constant->type != instruction.type)
+      continue;
+    auto value = integer_value(module, constant->result);
+    if (value.is_none() || !value->bits || (value->bits & (value->bits - 1)))
+      continue;
+    Word shift = 0;
+    for (auto bits = value->bits; bits > 1; bits >>= 1)
+      ++shift;
+    auto type = instruction.type;
+    auto result = instruction.result;
+    auto input = other->result;
+    auto amount = rstd_try(module.constant(type, shift, 32));
+    return Ok(Some(InstructionData{Op::ShiftLeftLogical,
+                                   words(type, result, input, amount)}));
   }
   return Ok(None());
 }

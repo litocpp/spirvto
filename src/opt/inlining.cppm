@@ -9,11 +9,12 @@ export namespace spirvto {
 struct InlineOptions {
   Word max_callee_instructions = 256;
   Word max_growth = 4096;
-  Word max_calls = 32;
+  Word max_calls = 4096;
 };
 struct InlineReport {
   Word calls_inlined = 0;
   Word instructions_added = 0;
+  Word direct_calls = 0;
   Word skipped_external = 0;
   Word skipped_recursive = 0;
   Word skipped_control_flow = 0;

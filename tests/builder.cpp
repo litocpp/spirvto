@@ -152,3 +152,25 @@ TEST(Builder, RejectsInvalidEncodingAndRetainsFirstError) {
   EXPECT_EQ(too_long.finish().unwrap_err().kind,
             BuildErrorKind::InstructionTooLong);
 }
+
+TEST(Builder, OrdersDebugSubsectionsIndependentlyOfEmissionOrder) {
+  Builder builder;
+  auto type = builder.integer(32);
+  builder.string_instruction(Section::Debug, Op::ModuleProcessed, {},
+                             "test"_str);
+  builder.string_instruction(Section::Debug, Op::Name, spirvto::words(type),
+                             "integer"_str);
+  auto source = builder.id();
+  builder.string_instruction(Section::Debug, Op::String, spirvto::words(source),
+                             "source"_str);
+  builder.emit(Section::Debug, Op::Source,
+               spirvto::spv::SourceLanguage::Unknown, 0u, source);
+  auto module = builder.finish_module().unwrap();
+  auto order = module.ordered_instructions();
+  ASSERT_EQ(order.len(), usize(5));
+  EXPECT_EQ(module.instruction(order[usize(0)])->op, Op::String);
+  EXPECT_EQ(module.instruction(order[usize(1)])->op, Op::Source);
+  EXPECT_EQ(module.instruction(order[usize(2)])->op, Op::Name);
+  EXPECT_EQ(module.instruction(order[usize(3)])->op, Op::ModuleProcessed);
+  EXPECT_EQ(module.instruction(order[usize(4)])->op, Op::TypeInt);
+}

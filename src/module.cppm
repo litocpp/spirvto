@@ -55,6 +55,24 @@ struct Instruction {
 struct IdReplacement {
   Word from = 0, to = 0;
 };
+enum class ExtendedInstructionSet {
+  Unknown,
+  Glsl450,
+  OpenCL100,
+  NonSemantic,
+  NonSemanticAuxData
+};
+enum class ReferenceKind { Semantic, Name, ResultDecoration, Pinned };
+struct ResultDecoration {
+  usize instruction{};
+  spv::Decoration kind;
+  Vec<Word> operands;
+};
+struct ResultMetadata {
+  Vec<Use> semantic_uses, pinned_uses;
+  Vec<usize> names;
+  Vec<ResultDecoration> decorations;
+};
 class InstructionRemap {
   rstd::collections::BTreeMap<u32, Word> ids_;
   friend class Module;
@@ -119,6 +137,7 @@ class Module {
   rstd::collections::BTreeMap<u64, Vec<Word>> constants_;
   bool constants_indexed_ = false;
   uint64_t revision_ = 0;
+  rstd::collections::BTreeMap<u32, ExtendedInstructionSet> extended_sets_;
   rstd::collections::BTreeMap<u32, usize> definitions_;
   friend class ModuleParser;
   friend class ModuleEdit;
@@ -126,11 +145,13 @@ class Module {
       -> Result<Module, Error>;
   auto mutable_definition(Word id) -> Instruction *;
   void detach_use(usize handle, usize operand);
+  void record_extended_set(Word id, ref<str> name);
 
 public:
   static auto parse(slice<Word> code) -> Result<Module, Error>;
   static auto parse(Vec<Word> code) -> Result<Module, Error>;
   static auto from_bytes(slice<uint8_t> code) -> Result<Module, Error>;
+  auto revision() const -> uint64_t { return revision_; }
   auto version() const -> Word { return header_[usize(1)]; }
   auto generator() const -> Word { return header_[usize(2)]; }
   auto bound() const -> Word { return header_[usize(3)]; }
@@ -142,6 +163,15 @@ public:
   auto definition(Word id) const -> const Instruction *;
   auto uses(Word id) const -> slice<Use>;
   auto has_annotations(Word id) const -> bool;
+  auto extended_instruction_set(Word id) const -> ExtendedInstructionSet;
+  auto reference_kind(Use use) const -> ReferenceKind;
+  auto result_metadata(Word id) const -> ResultMetadata;
+  auto same_result_metadata(Word left, Word right) const -> bool;
+  auto has_pinned_references(Word id) const -> bool;
+  auto has_semantic_uses(Word id) const -> bool;
+  // Callers prove value equivalence and definition availability.
+  auto erase_result(usize handle) -> Result<bool, Error>;
+  auto replace_result(usize handle, Word replacement) -> Result<bool, Error>;
   auto is_annotation(usize handle) const -> bool;
   auto has_extension(ref<str> name) const -> bool;
   auto replace_all_uses(Word from, Word to) -> Result<bool, Error>;
@@ -188,6 +218,8 @@ public:
   auto next_id() -> Result<Word, Error>;
   auto replace(usize handle, InstructionData data) -> Result<bool, Error>;
   auto erase(usize handle) -> Result<bool, Error>;
+  auto erase_result(usize handle) -> Result<bool, Error>;
+  auto replace_result(usize handle, Word replacement) -> Result<bool, Error>;
   auto insert_before(usize anchor, InstructionData data)
       -> Result<usize, Error>;
   auto move_before(usize handle, usize anchor) -> Result<bool, Error>;

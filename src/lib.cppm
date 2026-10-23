@@ -1,6 +1,7 @@
 export module spirvto;
 export import :spirv;
 export import :module;
+export import :dominance;
 export import :opt;
 export import :reflect;
 export import :builder;

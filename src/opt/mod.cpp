@@ -2,6 +2,7 @@ module;
 #include <rstd/macro.hpp>
 module spirvto;
 import :opt;
+import :opt.rewrite;
 import rstd;
 
 using namespace rstd::prelude;
@@ -22,6 +23,11 @@ auto optimize(Module &module, OptimizationOptions options)
     const auto rounds =
         options.max_cleanup_rounds ? options.max_cleanup_rounds : 1u;
     for (Word round = 0; round < rounds; ++round) {
+      const auto revision = module.revision();
+      auto rewritten = rstd_try(rewrite_simple(module));
+      report.bitcasts_simplified += Word(rewritten.bitcasts);
+      report.integers_rewritten += Word(rewritten.integers);
+      report.composites_rewritten += Word(rewritten.composites);
       auto local = rstd_try(optimize_local(module));
       report.folded += local.folded;
       report.commoned += local.commoned;
@@ -29,16 +35,25 @@ auto optimize(Module &module, OptimizationOptions options)
       report.integer_folds += local.integer_folds;
       report.copies_removed += local.copies_removed;
       report.composites_simplified += local.composites_simplified;
-      if (!options.control_flow)
-        return Ok(false);
-      auto cfg = rstd_try(optimize_control_flow(module));
+      report.local_commoned += local.commoned;
+      auto phis = rstd_try(simplify_phis(module));
+      report.phis_simplified += phis.simplified;
+      if (options.global_cse) {
+        auto redundancy = rstd_try(eliminate_redundancy(module));
+        report.commoned += redundancy.commoned;
+        report.local_commoned += redundancy.local_commoned;
+        report.cross_block_commoned += redundancy.cross_block_commoned;
+      }
+      if (options.control_flow) {
+        auto cfg = rstd_try(optimize_control_flow(module));
+        report.control_flow.branches += cfg.branches;
+        report.control_flow.blocks += cfg.blocks;
+        report.control_flow.phis += cfg.phis;
+        report.control_flow.merged += cfg.merged;
+        report.control_flow.functions += cfg.functions;
+      }
       ++report.cleanup_rounds;
-      report.control_flow.branches += cfg.branches;
-      report.control_flow.blocks += cfg.blocks;
-      report.control_flow.phis += cfg.phis;
-      report.control_flow.merged += cfg.merged;
-      report.control_flow.functions += cfg.functions;
-      if (!cfg.changed())
+      if (module.revision() == revision)
         return Ok(false);
     }
     report.cleanup_limit_reached = true;

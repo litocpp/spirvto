@@ -1,4 +1,4 @@
-module spirvto:opt.integer;
+module spirvto:opt.simplify.integer;
 
 import rstd;
 import :module;
@@ -9,4 +9,6 @@ using namespace rstd::prelude;
 namespace spirvto {
 auto fold_integer(Module &module, const Instruction &instruction)
     -> Result<Option<FoldResult>, Error>;
+auto rewrite_integer(Module &module, const Instruction &instruction)
+    -> Result<Option<InstructionData>, Error>;
 } // namespace spirvto

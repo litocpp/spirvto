@@ -6,6 +6,7 @@ import rstd;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
+using rstd::collections::BTreeMap;
 using spirvto::spv::Op;
 
 namespace spirvto {
@@ -195,9 +196,15 @@ static auto inline_replacement(slice<IdReplacement> replacements, Word id)
   return id;
 }
 
+static auto inline_direct(const Module &module, const Function &callee)
+    -> bool {
+  return callee.blocks.len() == usize(1) && callee.calls.is_empty() &&
+         !module.has_annotations(callee.blocks[usize(0)]);
+}
+
 static auto inline_call(Module &module, const ControlFlow &flow, usize handle,
-                        InlineOptions options, InlineReport &report)
-    -> Result<bool, Error> {
+                        InlineOptions options, InlineReport &report,
+                        ModuleEdit *batch = nullptr) -> Result<bool, Error> {
   const auto &call = *module.instruction(handle);
   const auto *callee = flow.function(call.value(3));
   if (!callee || callee->blocks.is_empty()) {
@@ -213,26 +220,29 @@ static auto inline_call(Module &module, const ControlFlow &flow, usize handle,
     ++report.skipped_recursive;
     return Ok(false);
   }
+  const bool direct = inline_direct(module, *callee);
   const auto *caller = flow.block(call.block);
-  if (!caller || caller->merge) {
+  if (!caller || (!direct && caller->merge)) {
     ++report.skipped_control_flow;
     return Ok(false);
   }
-  const auto *caller_function = flow.function(call.function);
-  for (auto block_id : caller_function->blocks) {
-    const auto *block = flow.block(block_id);
-    if (block->continue_target &&
-        inline_reaches(flow, block->continue_target, caller->id, block->id,
-                       block->merge)) {
-      ++report.skipped_control_flow;
-      return Ok(false);
+  if (!direct) {
+    const auto *caller_function = flow.function(call.function);
+    for (auto block_id : caller_function->blocks) {
+      const auto *block = flow.block(block_id);
+      if (block->continue_target &&
+          inline_reaches(flow, block->continue_target, caller->id, block->id,
+                         block->merge)) {
+        ++report.skipped_control_flow;
+        return Ok(false);
+      }
     }
-  }
-  for (auto current : caller->instructions) {
-    auto op = module.instruction(current)->op;
-    if (op == Op::SampledImage || op == Op::Image) {
-      ++report.skipped_unsupported;
-      return Ok(false);
+    for (auto current : caller->instructions) {
+      auto op = module.instruction(current)->op;
+      if (op == Op::SampledImage || op == Op::Image) {
+        ++report.skipped_unsupported;
+        return Ok(false);
+      }
     }
   }
   if (function.type != call.type ||
@@ -266,24 +276,26 @@ static auto inline_call(Module &module, const ControlFlow &flow, usize handle,
     return Ok(false);
   }
   const auto body_count = body.len().to_primitive();
-  const auto growth =
-      body_count + annotations.len().to_primitive() - Word(!returns_value);
-  if (body_count > options.max_callee_instructions ||
+  const auto growth = body_count + annotations.len().to_primitive() -
+                      (direct ? 2u : Word(!returns_value));
+  if (!options.max_growth || body_count > options.max_callee_instructions ||
       report.calls_inlined >= options.max_calls ||
       growth > options.max_growth - report.instructions_added) {
     ++report.skipped_budget;
     return Ok(false);
   }
 
-  auto edit = module.edit();
+  auto owned_edit = module.edit();
+  auto &edit = batch ? *batch : owned_edit;
   Vec<IdReplacement> replacements;
   for (usize p{}; p < callee->parameters.len(); ++p)
     replacements.push(
         IdReplacement{module.instruction(callee->parameters[p])->result,
                       call.value(Word(p.to_primitive()) + 4)});
   for (auto current : body) {
-    auto result = module.instruction(current)->result;
-    if (result)
+    const auto &instruction = *module.instruction(current);
+    auto result = instruction.result;
+    if (result && (!direct || instruction.op != Op::Label))
       replacements.push(IdReplacement{result, rstd_try(edit.next_id())});
   }
   InstructionRemap remap(replacements.as_slice());
@@ -291,10 +303,12 @@ static auto inline_call(Module &module, const ControlFlow &flow, usize handle,
       inline_replacement(replacements.as_slice(), callee->blocks[usize(0)]);
   auto exit = inline_replacement(
       replacements.as_slice(), callee->blocks[callee->blocks.len() - usize(1)]);
-  rstd_try(edit.insert_before(handle, InstructionData::branch(entry)));
+  if (!direct)
+    rstd_try(edit.insert_before(handle, InstructionData::branch(entry)));
   for (auto current : body) {
     const auto &instruction = *module.instruction(current);
-    if (instruction.op == Op::Return || instruction.op == Op::ReturnValue)
+    if (instruction.op == Op::Return || instruction.op == Op::ReturnValue ||
+        (direct && instruction.op == Op::Label))
       continue;
     rstd_try(edit.insert_before(
         handle, rstd_try(module.clone_instruction(current, remap))));
@@ -312,23 +326,26 @@ static auto inline_call(Module &module, const ControlFlow &flow, usize handle,
   for (auto annotation : annotations)
     rstd_try(edit.insert_before(
         annotation, rstd_try(module.clone_instruction(annotation, remap))));
-  for (auto successor : caller->successors) {
-    const auto *block = flow.block(successor);
-    for (auto current : block->instructions) {
-      const auto &instruction = *module.instruction(current);
-      if (instruction.op != Op::Phi)
-        continue;
-      auto incoming = rstd_try(module.phi_incoming(current));
-      for (auto &edge : incoming)
-        if (edge.parent == caller->id)
-          edge.parent = exit;
-      rstd_try(edit.replace(
-          current, InstructionData::phi(instruction.type, instruction.result,
-                                        incoming.as_slice())));
+  if (!direct)
+    for (auto successor : caller->successors) {
+      const auto *block = flow.block(successor);
+      for (auto current : block->instructions) {
+        const auto &instruction = *module.instruction(current);
+        if (instruction.op != Op::Phi)
+          continue;
+        auto incoming = rstd_try(module.phi_incoming(current));
+        for (auto &edge : incoming)
+          if (edge.parent == caller->id)
+            edge.parent = exit;
+        rstd_try(edit.replace(
+            current, InstructionData::phi(instruction.type, instruction.result,
+                                          incoming.as_slice())));
+      }
     }
-  }
-  rstd_try(edit.commit());
+  if (!batch)
+    rstd_try(edit.commit());
   ++report.calls_inlined;
+  report.direct_calls += Word(direct);
   report.instructions_added += Word(growth);
   return Ok(true);
 }
@@ -342,16 +359,35 @@ auto inline_functions(Module &module, InlineOptions options)
         ++report.skipped_control_flow;
     return Ok(report);
   }
-  Vec<Word> attempted;
+  BTreeMap<u32, bool> attempted;
   while (true) {
     auto flow = rstd_try(module.control_flow());
+    auto edit = module.edit();
     bool changed = false;
+    // Leaf bodies cannot change while their call sites are edited in this
+    // batch.
+    for (const auto &function : flow.functions()) {
+      for (auto handle : function.calls) {
+        const auto &call = *module.instruction(handle);
+        auto *callee = flow.function(call.value(3));
+        if (!callee || !inline_direct(module, *callee) ||
+            attempted.contains_key(u32(call.result)))
+          continue;
+        (void)attempted.insert(u32(call.result), true);
+        changed |=
+            rstd_try(inline_call(module, flow, handle, options, report, &edit));
+      }
+    }
+    if (changed) {
+      rstd_try(edit.commit());
+      continue;
+    }
     for (const auto &function : flow.functions()) {
       for (auto handle : function.calls) {
         auto result = module.instruction(handle)->result;
-        if (inline_contains(attempted.as_slice(), result))
+        if (attempted.contains_key(u32(result)))
           continue;
-        attempted.push(Word(result));
+        (void)attempted.insert(u32(result), true);
         if (rstd_try(inline_call(module, flow, handle, options, report))) {
           changed = true;
           break;

@@ -2,6 +2,7 @@ module;
 #include <rstd/macro.hpp>
 module spirvto;
 import :opt.cfg;
+import :opt.symbols;
 import :opt.semantics;
 import rstd;
 
@@ -16,28 +17,6 @@ static auto contains(slice<Word> values, Word value) -> bool {
     if (candidate == value)
       return true;
   return false;
-}
-
-static auto pinned(const Module &module, Word id) -> bool {
-  if (!module.has_annotations(id))
-    return false;
-  for (const auto &use : module.uses(id)) {
-    auto *user = module.instruction(use.instruction);
-    if (user && user->op != Op::Name && module.is_annotation(use.instruction))
-      return true;
-  }
-  return false;
-}
-
-static auto erase_names(const Module &module, ModuleEdit &edit, Word id)
-    -> Result<bool, Error> {
-  bool changed = false;
-  for (const auto &use : module.uses(id)) {
-    auto *user = module.instruction(use.instruction);
-    if (user && user->op == Op::Name)
-      changed |= rstd_try(edit.erase(use.instruction));
-  }
-  return Ok(changed);
 }
 
 struct FlowBlock {
@@ -207,7 +186,7 @@ static auto remove_unreachable(Module &module, const ControlFlow &cfg,
         auto *instruction = module.instruction(handle);
         if (!instruction->result)
           continue;
-        keep |= pinned(module, instruction->result);
+        keep |= has_non_name_annotations(module, instruction->result);
         for (const auto &use : module.uses(instruction->result)) {
           auto *user = module.instruction(use.instruction);
           if (!user || user->op == Op::Name)
@@ -301,8 +280,7 @@ static auto remove_unreachable(Module &module, const ControlFlow &cfg,
       auto *definition = module.definition(replacement);
       if (same && definition && definition->op != Op::Phi &&
           replaceable(module, *instruction, replacement)) {
-        rstd_try(edit.replace_all_uses(instruction->result, replacement));
-        rstd_try(edit.erase(handle));
+        rstd_try(edit.replace_result(handle, replacement));
       } else if (incoming.len() != original.len()) {
         rstd_try(edit.replace(
             handle, InstructionData::phi(instruction->type, instruction->result,
@@ -344,7 +322,7 @@ static auto merge_blocks(Module &module, const ControlFlow &cfg,
           successor->block->predecessors[usize(0)] != block->id ||
           successor->block->id == state.block->id ||
           consumed.contains_key(u32(successor->block->id)) ||
-          pinned(module, successor->block->id))
+          has_non_name_annotations(module, successor->block->id))
         break;
       bool phi = false;
       for (auto handle : successor->block->instructions)
@@ -383,71 +361,6 @@ static auto merge_blocks(Module &module, const ControlFlow &cfg,
   return Ok(changed);
 }
 
-static auto remove_functions(Module &module, const ControlFlow &cfg,
-                             ControlFlowReport &report) -> Result<bool, Error> {
-  Vec<Word> pending;
-  bool entry = false;
-  for (const auto &instruction : module.instructions()) {
-    if (instruction.erased)
-      continue;
-    if (instruction.op == Op::EntryPoint) {
-      pending.push(Word(instruction.value(2)));
-      entry = true;
-    }
-  }
-  if (!entry)
-    return Ok(false);
-  for (const auto &function : cfg.functions()) {
-    bool keep = false;
-    for (auto handle : function.instructions) {
-      auto *instruction = module.instruction(handle);
-      if (!instruction->result)
-        continue;
-      keep |= pinned(module, instruction->result);
-      for (const auto &use : module.uses(instruction->result)) {
-        auto *user = module.instruction(use.instruction);
-        if (!user || user->op == Op::Name || user->op == Op::EntryPoint ||
-            user->function == function.id)
-          continue;
-        if (instruction->result == function.id &&
-            user->op == Op::FunctionCall && use.operand == 3)
-          continue;
-        keep = true;
-      }
-    }
-    if (keep)
-      pending.push(Word(function.id));
-  }
-  BTreeMap<u32, bool> live;
-  for (usize head{}; head < pending.len(); ++head) {
-    auto id = pending[head];
-    if (live.contains_key(u32(id)))
-      continue;
-    (void)live.insert(u32(id), true);
-    auto *function = cfg.function(id);
-    if (function)
-      for (auto call : function->calls)
-        pending.push(Word(module.instruction(call)->value(3)));
-  }
-  auto edit = module.edit();
-  bool changed = false;
-  for (const auto &function : cfg.functions()) {
-    if (live.contains_key(u32(function.id)))
-      continue;
-    for (auto handle : function.instructions) {
-      auto *instruction = module.instruction(handle);
-      if (instruction->result)
-        rstd_try(erase_names(module, edit, instruction->result));
-      rstd_try(edit.erase(handle));
-    }
-    ++report.functions;
-    changed = true;
-  }
-  if (changed)
-    rstd_try(edit.commit());
-  return Ok(changed);
-}
-
 auto optimize_control_flow(Module &module) -> Result<ControlFlowReport, Error> {
   ControlFlowReport report;
   auto cfg = rstd_try(module.control_flow());
@@ -457,7 +370,7 @@ auto optimize_control_flow(Module &module) -> Result<ControlFlowReport, Error> {
     if (rstd_try(merge_blocks(module, cfg, report)))
       cfg = rstd_try(module.control_flow());
   }
-  rstd_try(remove_functions(module, cfg, report));
+  report.functions += rstd_try(remove_unused_functions(module, cfg));
   return Ok(report);
 }
 } // namespace spirvto

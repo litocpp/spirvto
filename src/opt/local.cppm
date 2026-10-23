@@ -2,9 +2,6 @@ export module spirvto:opt.local;
 
 import rstd;
 export import :module;
-import :opt.semantics;
-import :opt.integer;
-import :opt.composite;
 
 using namespace rstd::prelude;
 

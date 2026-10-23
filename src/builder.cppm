@@ -28,7 +28,9 @@ enum class Section : uint32_t {
   MemoryModel,
   EntryPoints,
   ExecutionModes,
+  DebugSource,
   Debug,
+  DebugProcessed,
   Annotations,
   Declarations,
   Globals,
@@ -157,6 +159,14 @@ public:
     if (opcode == spv::Op::TypeInt && operands.len() == usize(3))
       (void)signed_integers_.insert(u32(operands[usize(0)]),
                                     operands[usize(2)] != 0);
+    if (section == Section::Debug) {
+      if (opcode == spv::Op::String || opcode == spv::Op::Source ||
+          opcode == spv::Op::SourceContinued ||
+          opcode == spv::Op::SourceExtension)
+        section = Section::DebugSource;
+      else if (opcode == spv::Op::ModuleProcessed)
+        section = Section::DebugProcessed;
+    }
     auto &output = sections_[usize(uint32_t(section))];
     output.push((uint32_t(operands.len().to_primitive() + 1) << 16) |
                 uint32_t(opcode));

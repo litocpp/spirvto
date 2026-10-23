@@ -89,6 +89,7 @@ TEST(SpirvControlFlow, ConstantSelectionRemovesDeadSideEffectsAndRepairsPhi) {
   source.label(merge);
   auto phi =
       b.result(Section::Functions, Op::Phi, type, first, left, second, right);
+  b.string_instruction(Section::Debug, Op::Name, words(phi), "selected"_str);
   source.store(output, phi);
   source.end();
   auto module = source.finish();
@@ -96,6 +97,7 @@ TEST(SpirvControlFlow, ConstantSelectionRemovesDeadSideEffectsAndRepairsPhi) {
   EXPECT_EQ(count(module, Op::BranchConditional), 0u);
   EXPECT_EQ(count(module, Op::SelectionMerge), 0u);
   EXPECT_EQ(count(module, Op::Phi), 0u);
+  EXPECT_EQ(count(module, Op::Name), 0u);
   EXPECT_EQ(count(module, Op::Store), 1u);
   EXPECT_EQ(count(module, Op::Label), 1u);
   for (const auto &instruction : module.instructions())

@@ -290,7 +290,7 @@ TEST(SpirvInline, RejectsDirectAndMutualRecursion) {
   }
 }
 
-TEST(SpirvInline, RejectsCallerMergeHeadersAndMultipleReturns) {
+TEST(SpirvInline, PreservesMergeHeadersAndRejectsMultipleReturns) {
   {
     InlineModule source;
     source.call();
@@ -306,10 +306,12 @@ TEST(SpirvInline, RejectsCallerMergeHeadersAndMultipleReturns) {
     source.end();
     source.simple_helper();
     auto module = source.finish();
-    auto original = module.encode_words();
     auto report = spirvto::inline_functions(module).unwrap();
-    EXPECT_EQ(report.skipped_control_flow, 1u);
-    EXPECT_EQ(module.encode_words(), original);
+    EXPECT_EQ(report.calls_inlined, 1u);
+    EXPECT_EQ(report.direct_calls, 1u);
+    EXPECT_EQ(inline_count(module, Op::Label, source.entry.value), 2u);
+    EXPECT_EQ(inline_count(module, Op::SelectionMerge), 1u);
+    EXPECT_TRUE(Module::parse(module.encode_words()).is_ok());
   }
   {
     InlineModule source;
@@ -466,7 +468,7 @@ TEST(SpirvInline, KeepsGroupDecoratedBodies) {
   EXPECT_EQ(module.encode_words(), original);
 }
 
-TEST(SpirvInline, KeepsCallsInContinueConstructs) {
+TEST(SpirvInline, PreservesContinueConstructsForLeafCalls) {
   InlineModule source;
   auto &builder = source.builder;
   auto header = builder.id(), body = builder.id(), next = builder.id(),
@@ -487,10 +489,13 @@ TEST(SpirvInline, KeepsCallsInContinueConstructs) {
   source.end();
   source.simple_helper();
   auto module = source.finish();
-  auto original = module.encode_words();
   auto report = spirvto::inline_functions(module).unwrap();
-  EXPECT_EQ(report.skipped_control_flow, 1u);
-  EXPECT_EQ(module.encode_words(), original);
+  EXPECT_EQ(report.direct_calls, 1u);
+  EXPECT_EQ(inline_count(module, Op::FunctionCall), 0u);
+  auto flow = module.control_flow().unwrap();
+  EXPECT_EQ(flow.block(header.value)->continue_target, next.value);
+  EXPECT_EQ(flow.block(next.value)->successors[usize(0)], header.value);
+  EXPECT_TRUE(Module::parse(module.encode_words()).is_ok());
 }
 
 TEST(SpirvInline, KeepsFunctionMemoryLifetimeOperations) {
@@ -534,5 +539,81 @@ TEST(SpirvInline, KeepsFunctionMemoryLifetimeOperations) {
   auto report = spirvto::inline_functions(module).unwrap();
   EXPECT_EQ(report.calls_inlined, 0u);
   EXPECT_EQ(report.skipped_unsupported, 1u);
+  EXPECT_EQ(module.encode_words(), original);
+}
+
+TEST(SpirvInline, BatchesDependentLeafCallsWithoutSplittingBlocks) {
+  InlineModule source;
+  auto value = source.argument;
+  for (Word i = 0; i < 96; ++i)
+    value = source.builder.result(Section::Functions, Op::FunctionCall,
+                                  source.type, source.helper, value);
+  source.end();
+  source.simple_helper();
+  auto module = source.finish();
+  auto report = spirvto::inline_functions(module).unwrap();
+  EXPECT_EQ(report.calls_inlined, 96u);
+  EXPECT_EQ(report.direct_calls, 96u);
+  EXPECT_EQ(report.instructions_added, 96u);
+  EXPECT_EQ(inline_count(module, Op::FunctionCall), 0u);
+  EXPECT_EQ(inline_count(module, Op::Label, source.entry.value), 1u);
+  auto previous = value.value;
+  for (Word i = 0; i < 96; ++i) {
+    const auto *copy = module.definition(previous);
+    ASSERT_NE(copy, nullptr);
+    EXPECT_EQ(copy->op, Op::CopyObject);
+    const auto *add = module.definition(copy->value(3));
+    ASSERT_NE(add, nullptr);
+    EXPECT_EQ(add->op, Op::FAdd);
+    EXPECT_EQ(add->value(3), add->value(4));
+    previous = add->value(3);
+  }
+  EXPECT_EQ(previous, source.argument.value);
+  EXPECT_TRUE(Module::parse(module.encode_words()).is_ok());
+}
+
+TEST(SpirvInline, DirectGrowthBudgetAndIdentityCallsRemainBounded) {
+  for (bool identity : array<bool, 2>{false, true}) {
+    InlineModule source;
+    for (Word i = 0; i < 64; ++i)
+      source.call();
+    source.end();
+    auto parameter = source.begin_helper();
+    source.return_value(identity ? parameter
+                                 : source.builder.result(Section::Functions,
+                                                         Op::FAdd, source.type,
+                                                         parameter, parameter));
+    auto module = source.finish();
+    auto report =
+        spirvto::inline_functions(module, {.max_growth = 40, .max_calls = 48})
+            .unwrap();
+    EXPECT_EQ(report.direct_calls, identity ? 48u : 40u);
+    EXPECT_EQ(report.instructions_added, identity ? 0u : 40u);
+    EXPECT_EQ(report.skipped_budget, identity ? 16u : 24u);
+    EXPECT_EQ(inline_count(module, Op::FunctionCall), identity ? 16u : 24u);
+  }
+}
+
+TEST(SpirvInline, RetainsStructuredCalleeInCallerHeader) {
+  InlineModule source;
+  auto &builder = source.builder;
+  source.call();
+  auto merge = builder.id();
+  auto condition = builder.declare(Op::ConstantTrue, words(builder.boolean()));
+  builder.emit(Section::Functions, Op::SelectionMerge, merge,
+               SelectionControl::None);
+  builder.emit(Section::Functions, Op::BranchConditional, condition, merge,
+               merge);
+  builder.emit(Section::Functions, Op::Label, merge);
+  source.end();
+  auto parameter = source.begin_helper();
+  auto exit = builder.id();
+  builder.emit(Section::Functions, Op::Branch, exit);
+  builder.emit(Section::Functions, Op::Label, exit);
+  source.return_value(parameter);
+  auto module = source.finish();
+  auto original = module.encode_words();
+  auto report = spirvto::inline_functions(module).unwrap();
+  EXPECT_EQ(report.skipped_control_flow, 1u);
   EXPECT_EQ(module.encode_words(), original);
 }

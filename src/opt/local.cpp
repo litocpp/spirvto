@@ -2,10 +2,10 @@ module;
 #include <rstd/macro.hpp>
 module spirvto;
 import :opt.local;
+import :opt.cse;
 import :opt.support;
 import :opt.semantics;
-import :opt.integer;
-import :opt.composite;
+import :opt.simplify;
 import rstd;
 
 using namespace rstd::prelude;
@@ -18,28 +18,6 @@ struct CseSlot {
   bool registered = false;
   bool queued = false;
 };
-
-auto expression_hash(const Instruction &instruction) -> uint64_t {
-  uint64_t hash = 14695981039346656037ull;
-  auto mix = [&](Word value) { hash = (hash ^ value) * 1099511628211ull; };
-  mix(instruction.block);
-  for (Word position = 0; position < instruction.count; ++position)
-    if (position != 2)
-      mix(instruction.value(position));
-  return hash;
-}
-
-auto same_expression(const Instruction &left, const Instruction &right)
-    -> bool {
-  if (left.block != right.block || left.function != right.function ||
-      left.count != right.count || left.op != right.op ||
-      left.type != right.type)
-    return false;
-  for (Word position = 0; position < left.count; ++position)
-    if (position != 2 && left.value(position) != right.value(position))
-      return false;
-  return true;
-}
 
 class LocalOptimizer {
   Module &module;
@@ -55,7 +33,7 @@ class LocalOptimizer {
     const auto *instruction = module.instruction(handle);
     if (!instruction || instruction->erased || !instruction->function ||
         !instruction->block || !instruction->result ||
-        !locally_pure(instruction->op))
+        !can_eliminate_if_unused(module, *instruction))
       return;
     slots[handle].queued = true;
     pending.push(usize(handle));
@@ -86,7 +64,7 @@ class LocalOptimizer {
   auto erase(usize handle) -> Result<bool, Error> {
     auto dependencies = module.instruction(handle)->ids.clone();
     unregister(handle);
-    auto removed = rstd_try(module.erase(handle));
+    auto removed = rstd_try(module.erase_result(handle));
     if (removed)
       enqueue_dependencies(dependencies.as_slice());
     return Ok(removed);
@@ -97,8 +75,11 @@ class LocalOptimizer {
     Vec<usize> users;
     for (const auto &use : module.uses(result))
       users.push(usize(use.instruction));
-    rstd_try(module.replace_all_uses(result, replacement));
-    auto removed = rstd_try(erase(handle));
+    auto dependencies = module.instruction(handle)->ids.clone();
+    unregister(handle);
+    auto removed = rstd_try(module.replace_result(handle, replacement));
+    if (removed)
+      enqueue_dependencies(dependencies.as_slice());
     for (auto user : users)
       enqueue(user);
     return Ok(removed);
@@ -108,9 +89,9 @@ class LocalOptimizer {
     unregister(handle);
     auto *instruction = module.instruction(handle);
     if (!instruction || instruction->erased ||
-        module.has_annotations(instruction->result))
+        !can_eliminate_if_unused(module, *instruction))
       return Ok(false);
-    if (module.uses(instruction->result).is_empty()) {
+    if (!module.has_semantic_uses(instruction->result)) {
       if (rstd_try(erase(handle)))
         ++report.dead;
       return Ok(true);
@@ -140,16 +121,21 @@ class LocalOptimizer {
       return Ok(true);
     }
 
-    auto hash = expression_hash(*instruction);
+    if (!can_common(module, *instruction))
+      return Ok(false);
+    const ExpressionKey key{instruction->result, instruction->words.as_slice()};
+    const auto hash = key.hash() ^ uint64_t(instruction->block);
     Vec<usize> candidates;
     auto bucket = expressions.get(u64(hash));
     if (bucket.is_some())
       candidates = (**bucket).clone();
     for (auto candidate : candidates) {
       auto *earlier = module.instruction(candidate);
-      if (!earlier || earlier->erased ||
-          module.has_annotations(earlier->result) ||
-          !same_expression(*instruction, *earlier))
+      if (!earlier || earlier->erased || !can_common(module, *earlier) ||
+          instruction->block != earlier->block ||
+          instruction->function != earlier->function ||
+          !key.equivalent(module, ExpressionKey{earlier->result,
+                                                earlier->words.as_slice()}))
         continue;
       if (slots[candidate].order < slots[handle].order) {
         if (rstd_try(replace(handle, earlier->result)))
