@@ -1,32 +1,11 @@
 export module spirvto:reflect;
 
 import rstd;
-export import :spirv;
+export import :module;
 
 using namespace rstd::prelude;
 
 export namespace spirvto {
-using Word = rstd::uint32_t;
-
-enum class ErrorKind {
-  InvalidHeader,
-  TruncatedInstruction,
-  UnknownInstruction,
-  InvalidOperand,
-  InvalidId,
-  InvalidString,
-  MissingEntryPoint,
-  UnsupportedType,
-  UnsupportedConstant,
-  UnsupportedDecoration,
-  MissingDecoration,
-  RecursiveType,
-  Overflow
-};
-struct Error {
-  ErrorKind kind;
-  Word word_offset;
-};
 enum class ScalarKind {
   Unknown,
   Boolean,
@@ -95,6 +74,9 @@ struct Reflection {
   Vec<InterfaceVariable> inputs;
   Vec<InterfaceVariable> outputs;
 };
+auto reflect(const Module &module, ref<str> entry_point)
+    -> Result<Reflection, Error>;
+auto reflect(const Module &module) -> Result<Reflection, Error>;
 auto reflect(slice<Word> code, ref<str> entry_point)
     -> Result<Reflection, Error>;
 auto reflect(slice<Word> code) -> Result<Reflection, Error>;

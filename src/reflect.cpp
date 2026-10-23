@@ -1,5 +1,4 @@
 module spirvto;
-import :grammar;
 import rstd;
 
 using namespace rstd::prelude;
@@ -9,11 +8,6 @@ using rstd::collections::BTreeMap;
 using spv::Decoration;
 using spv::Op;
 
-struct Instruction {
-  Word offset = 0, count = 0, result = 0, type = 0, function = 0;
-  Op op = Op::Nop;
-  Vec<Word> ids;
-};
 struct DecorationInfo {
   Word target, member, kind, value;
 };
@@ -22,15 +16,13 @@ struct NameInfo {
   String value;
 };
 
-class Parser {
-  slice<Word> code;
-  Vec<Instruction> instructions;
-  BTreeMap<u32, usize> definitions;
+class Reflector {
+  const Module &module;
+  slice<Instruction> instructions;
   Vec<DecorationInfo> decorations;
   Vec<NameInfo> names;
   Error error{ErrorKind::InvalidHeader, 0};
   bool failed = false;
-  Word bound = 0;
   Word context = 0;
 
   auto fail(ErrorKind kind, Word offset) -> bool {
@@ -39,27 +31,24 @@ class Parser {
     failed = true;
     return false;
   }
-  auto word(Word offset) const -> Word { return code[usize(offset)]; }
   auto get(Word id) -> const Instruction * {
-    auto position = definitions.get(u32(id));
-    if (position.is_none()) {
+    const auto *definition = module.definition(id);
+    if (!definition)
       fail(ErrorKind::InvalidId, 0);
-      return nullptr;
-    }
-    return &instructions[**position];
+    return definition;
   }
   auto value(const Instruction &i, Word index) -> Word {
     if (index >= i.count) {
       fail(ErrorKind::InvalidOperand, i.offset);
       return 0;
     }
-    return word(i.offset + index);
+    return i.value(index);
   }
-  auto string(Word &cursor, Word end) -> String {
+  auto string(const Instruction &i, Word &cursor) -> String {
     Vec<u8> bytes;
     bool terminated = false;
-    while (cursor < end && !terminated) {
-      Word part = word(cursor++);
+    while (cursor < i.count && !terminated) {
+      Word part = i.value(cursor++);
       for (Word shift = 0; shift < 32; shift += 8) {
         auto byte = (part >> shift) & 255;
         if (byte == 0) {
@@ -79,89 +68,6 @@ class Parser {
       return {};
     }
     return rstd::move(text).unwrap();
-  }
-  auto operands(Instruction &i, Word offset, Word count, Word &cursor, Word end,
-                Word depth) -> bool {
-    if (depth > 32)
-      return fail(ErrorKind::InvalidOperand, cursor);
-    for (Word p = 0; p < count; ++p) {
-      auto operand = grammar::operands[offset + p];
-      if (operand.quantifier && cursor == end)
-        continue;
-      do {
-        if (!operand_value(i, operand.kind, cursor, end, depth + 1))
-          return false;
-      } while (operand.quantifier == 2 && cursor < end);
-    }
-    return true;
-  }
-  auto operand_value(Instruction &i, Word kind_index, Word &cursor, Word end,
-                     Word depth) -> bool {
-    const auto kind = grammar::kinds[kind_index];
-    if (kind.category == 4)
-      return operands(i, kind.base, kind.bases, cursor, end, depth);
-    if (cursor >= end)
-      return fail(ErrorKind::TruncatedInstruction, cursor);
-    const Word v = word(cursor);
-    if (kind.special == 1) {
-      (void)string(cursor, end);
-      return !failed;
-    }
-    if (kind.special == 2 ||
-        (i.op == Op::Switch && kind.category == 1 && cursor >= i.offset + 3)) {
-      // Constants and switch literals use the width of their declared type.
-      Word width = 32;
-      Word type = i.type;
-      if (i.op == Op::Switch) {
-        auto selector = get(value(i, 1));
-        if (!selector)
-          return false;
-        type = selector->type;
-      }
-      if (type) {
-        auto t = get(type);
-        if (!t)
-          return false;
-        width = value(*t, 2);
-      }
-      const Word length = (width + 31) / 32;
-      if (!length || length > end - cursor)
-        return fail(ErrorKind::InvalidOperand, cursor);
-      cursor += length;
-      return true;
-    }
-    ++cursor;
-    if (kind.category == 0) {
-      if (!v || v >= bound)
-        return fail(ErrorKind::InvalidId, cursor - 1);
-      if (kind.special == 3)
-        i.result = v;
-      else {
-        i.ids.push(Word(v));
-        if (kind.special == 4)
-          i.type = v;
-      }
-    } else if (kind.category == 2 || kind.category == 3) {
-      Word remaining = v;
-      bool matched = false;
-      for (Word p = 0; p < kind.count; ++p) {
-        const auto e = grammar::enumerants[kind.offset + p];
-        const bool match = kind.category == 2
-                               ? e.value == v
-                               : (e.value ? (v & e.value) == e.value : v == 0);
-        if (!match)
-          continue;
-        matched = true;
-        remaining &= ~e.value;
-        if (!operands(i, e.offset, e.count, cursor, end, depth))
-          return false;
-        if (kind.category == 2)
-          break;
-      }
-      if (!matched || (kind.category == 3 && remaining))
-        return fail(ErrorKind::InvalidOperand, cursor - 1);
-    }
-    return true;
   }
   auto decoration(Word id, Decoration kind, Word member = 0xffffffffu) const
       -> Option<Word> {
@@ -367,58 +273,14 @@ class Parser {
       out.numeric = numeric(id);
     return out;
   }
-  auto parse() -> bool {
-    if (code.len() < usize(5) || code.len() > usize(0xffffffffu))
-      return fail(ErrorKind::InvalidHeader, 0);
-    bound = word(3);
-    if (word(0) != spv::MagicNumber || !bound || word(4) ||
-        (word(1) & 0xff0000ffu) || word(1) < 0x10000 || word(1) > spv::Version)
-      return fail(ErrorKind::InvalidHeader, 0);
-    Word function = 0;
-    for (Word offset = 5; offset < code.len().to_primitive();) {
-      context = offset;
-      Instruction i;
-      i.offset = offset;
-      i.count = word(offset) >> 16;
-      i.op = static_cast<Op>(word(offset) & 0xffff);
-      if (!i.count || i.count > code.len().to_primitive() - offset)
-        return fail(ErrorKind::TruncatedInstruction, offset);
-      const grammar::Instruction *schema = nullptr;
-      Word low = 0,
-           high = sizeof(grammar::instructions) / sizeof(grammar::Instruction);
-      while (low < high) {
-        Word mid = low + (high - low) / 2;
-        if (grammar::instructions[mid].opcode < static_cast<Word>(i.op))
-          low = mid + 1;
-        else
-          high = mid;
-      }
-      if (low < sizeof(grammar::instructions) / sizeof(grammar::Instruction) &&
-          grammar::instructions[low].opcode == static_cast<Word>(i.op))
-        schema = &grammar::instructions[low];
-      if (!schema)
-        return fail(ErrorKind::UnknownInstruction, offset);
-      Word cursor = offset + 1;
-      if (!operands(i, schema->offset, schema->count, cursor, offset + i.count,
-                    0))
-        return false;
-      if (cursor != offset + i.count)
-        return fail(ErrorKind::InvalidOperand, cursor);
-      if (i.op == Op::Function)
-        function = i.result;
-      i.function = function;
-      if (i.op == Op::FunctionEnd)
-        function = 0;
-      if (i.result) {
-        if (definitions.get(u32(i.result)).is_some())
-          return fail(ErrorKind::InvalidId, offset);
-        (void)definitions.insert(u32(i.result), instructions.len());
-      }
+  auto collect_metadata() -> bool {
+    for (const auto &i : instructions) {
+      if (i.erased)
+        continue;
       if (i.op == Op::Name || i.op == Op::MemberName) {
         const Word member = i.op == Op::Name ? 0xffffffffu : value(i, 2);
-        Word start = offset + (i.op == Op::Name ? 2 : 3);
-        names.push(
-            NameInfo{value(i, 1), member, string(start, offset + i.count)});
+        Word start = i.op == Op::Name ? 2 : 3;
+        names.push(NameInfo{value(i, 1), member, string(i, start)});
       }
       if (i.op == Op::Decorate || i.op == Op::MemberDecorate) {
         const Word index = i.op == Op::Decorate ? 2 : 3;
@@ -428,33 +290,24 @@ class Parser {
       }
       if (i.op == Op::GroupDecorate || i.op == Op::GroupMemberDecorate ||
           i.op == Op::DecorateId)
-        return fail(ErrorKind::UnsupportedDecoration, offset);
-      offset += i.count;
-      instructions.push(rstd::move(i));
-    }
-    if (function)
-      return fail(ErrorKind::TruncatedInstruction, 0);
-    for (const auto &i : instructions) {
-      context = i.offset;
-      for (auto id : i.ids)
-        if (!get(id))
-          return false;
+        return fail(ErrorKind::UnsupportedDecoration, i.offset);
     }
     return !failed;
   }
 
 public:
-  explicit Parser(slice<Word> code) : code(code) {}
+  explicit Reflector(const Module &module)
+      : module(module), instructions(module.instructions()) {}
   auto run(ref<str> requested) -> Result<Reflection, Error> {
-    if (!parse())
+    if (!collect_metadata())
       return Err(error);
     Reflection out;
     const Instruction *entry = nullptr;
     Word interfaces = 0;
     for (const auto &i : instructions)
-      if (i.op == Op::EntryPoint) {
-        Word cursor = i.offset + 3;
-        auto text = string(cursor, i.offset + i.count);
+      if (!i.erased && i.op == Op::EntryPoint) {
+        Word cursor = 3;
+        auto text = string(i, cursor);
         if (requested.is_empty() || text.as_str() == requested) {
           entry = &i;
           interfaces = cursor;
@@ -480,12 +333,12 @@ public:
         pending.push(Word(ref));
       if (n->op == Op::Function)
         for (const auto &i : instructions)
-          if (i.function == id)
+          if (!i.erased && i.function == id)
             for (auto ref : i.ids)
               pending.push(Word(ref));
     }
-    for (Word p = interfaces; p < entry->offset + entry->count; ++p) {
-      auto n = get(word(p));
+    for (Word p = interfaces; p < entry->count; ++p) {
+      auto n = get(value(*entry, p));
       if (!n || n->op != Op::Variable)
         return Err(Error{ErrorKind::InvalidId, p});
       const auto storage = static_cast<spv::StorageClass>(value(*n, 3));
@@ -502,7 +355,7 @@ public:
         out.outputs.push(rstd::move(variable));
     }
     for (const auto &n : instructions)
-      if (n.op == Op::Variable && !n.function) {
+      if (!n.erased && n.op == Op::Variable && !n.function) {
         auto storage = static_cast<spv::StorageClass>(value(n, 3));
         if (storage != spv::StorageClass::UniformConstant &&
             storage != spv::StorageClass::Uniform &&
@@ -587,8 +440,19 @@ public:
 
 auto spirvto::reflect(slice<Word> code, ref<str> entry_point)
     -> Result<Reflection, Error> {
-  return Parser(code).run(entry_point);
+  auto parsed = Module::parse(code);
+  if (parsed.is_err())
+    return Err(parsed.unwrap_err());
+  return reflect(parsed.unwrap(), entry_point);
 }
 auto spirvto::reflect(slice<Word> code) -> Result<Reflection, Error> {
   return reflect(code, ""_str);
+}
+
+auto spirvto::reflect(const Module &module, ref<str> entry_point)
+    -> Result<Reflection, Error> {
+  return Reflector(module).run(entry_point);
+}
+auto spirvto::reflect(const Module &module) -> Result<Reflection, Error> {
+  return reflect(module, ""_str);
 }

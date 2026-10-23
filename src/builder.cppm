@@ -1,9 +1,8 @@
 export module spirvto:builder;
 import rstd;
-export import :instructions;
+export import :module;
 
 using namespace rstd::prelude;
-using rstd::vec::Vec;
 
 export namespace spirvto {
 struct Id {
@@ -44,11 +43,13 @@ enum class BuildErrorKind {
   InvalidResult,
   InvalidString,
   InvalidConstant,
-  IdOverflow
+  IdOverflow,
+  InvalidModule
 };
 struct BuildError {
   BuildErrorKind kind;
   spv::Op opcode;
+  Error module_error{ErrorKind::InvalidHeader, 0};
 };
 struct ModuleOptions {
   uint32_t version = spv::Version;
@@ -64,6 +65,7 @@ class Builder {
   uint32_t next_ = 1;
   array<Vec<uint32_t>, size_t(Section::Count)> sections_;
   Vec<Declaration> declarations_;
+  rstd::collections::BTreeMap<u32, bool> signed_integers_;
   Option<BuildError> error_;
 
   void fail(BuildErrorKind kind, spv::Op opcode = spv::Op::Nop) {
@@ -152,6 +154,9 @@ public:
         return;
       }
     }
+    if (opcode == spv::Op::TypeInt && operands.len() == usize(3))
+      (void)signed_integers_.insert(u32(operands[usize(0)]),
+                                    operands[usize(2)] != 0);
     auto &output = sections_[usize(uint32_t(section))];
     output.push((uint32_t(operands.len().to_primitive() + 1) << 16) |
                 uint32_t(opcode));
@@ -211,7 +216,9 @@ public:
     if (width == 1)
       return declare(bits ? spv::Op::ConstantTrue : spv::Op::ConstantFalse,
                      words(type));
-    auto operands = words(type, uint32_t(bits));
+    const auto sign = signed_integers_.get(u32(type.value));
+    auto operands = words(
+        type, integer_literal_word(bits, width, sign.is_some() && **sign));
     if (width == 64)
       operands.push(uint32_t(bits >> 32));
     return declare(spv::Op::Constant, rstd::move(operands));
@@ -231,6 +238,20 @@ public:
                    slice<Id> interfaces = {}) {
     string_instruction(Section::EntryPoints, spv::Op::EntryPoint,
                        words(model, entry), name, interfaces);
+  }
+  auto finish_module() const -> Result<Module, BuildError> {
+    if (error_.is_some())
+      return Err(*error_);
+    auto output = words(spv::MagicNumber, options_.version, options_.generator,
+                        next_, 0u);
+    for (const auto &section : sections_)
+      for (auto value : section)
+        output.push(uint32_t(value));
+    auto parsed = Module::parse(rstd::move(output));
+    if (parsed.is_err())
+      return Err(BuildError{BuildErrorKind::InvalidModule, spv::Op::Nop,
+                            parsed.unwrap_err()});
+    return Ok(rstd::move(parsed).unwrap());
   }
   auto finish() const -> Result<Vec<uint8_t>, BuildError> {
     if (error_.is_some())
