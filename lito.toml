@@ -20,4 +20,4 @@ sources = ["tests/main.cpp", "tests/reflect.cpp"]
 
 [[test]]
 name = "spirvto-builder-tests"
-sources = ["tests/main.cpp", "tests/builder.cpp", "tests/opt.cpp"]
+sources = ["tests/main.cpp", "tests/builder.cpp", "tests/opt.cpp", "tests/module_edit.cpp", "tests/control_flow.cpp", "tests/inline.cpp"]

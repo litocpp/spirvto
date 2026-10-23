@@ -1,5 +1,7 @@
 module spirvto;
 import :grammar;
+import :module.cfg;
+import :module.edit;
 import rstd;
 
 using namespace rstd::prelude;
@@ -35,6 +37,7 @@ class ModuleParser {
   Module module_;
   Error error_{ErrorKind::InvalidHeader, 0};
   bool failed_ = false;
+  rstd::collections::BTreeMap<u32, Word> replacements_;
 
   auto fail(ErrorKind kind, Word offset) -> bool {
     if (!failed_)
@@ -97,7 +100,7 @@ class ModuleParser {
       return operands(i, kind.base, kind.bases, cursor, depth);
     if (cursor >= i.count)
       return fail(ErrorKind::TruncatedInstruction, i.offset + cursor);
-    const Word value = i.value(cursor);
+    Word value = i.value(cursor);
     if (kind.special == 1)
       return string(i, cursor);
     if (kind.special == 2 ||
@@ -125,6 +128,17 @@ class ModuleParser {
     }
     const Word position = cursor++;
     if (kind.category == 0) {
+      if (kind.special != 3) {
+        const auto replacement = replacements_.get(u32(value));
+        if (replacement.is_some()) {
+          value = **replacement;
+          i.words[usize(position)] = value;
+          const auto *info = instruction_info(i.op);
+          if (info->result_type != absent_operand &&
+              position == info->result_type + 1)
+            i.type = value;
+        }
+      }
       if (!value || value >= module_.bound())
         return fail(ErrorKind::InvalidId, i.offset + position);
       if (kind.special != 3) {
@@ -154,28 +168,36 @@ class ModuleParser {
     }
     return true;
   }
-  auto parse(slice<Word> code) -> bool {
-    if (code.len() < usize(5) || code.len() > usize(0xffffffffu))
-      return fail(ErrorKind::InvalidHeader, 0);
-    for (usize p{}; p < usize(5); ++p)
-      module_.header_[p] = code[p];
-    if (code[usize(0)] != spv::MagicNumber || !module_.bound() ||
-        code[usize(4)] || (module_.version() & 0xff0000ffu) ||
-        module_.version() < 0x10000 || module_.version() > spv::Version)
-      return fail(ErrorKind::InvalidHeader, 0);
-    Word function = 0, block = 0;
-    for (Word offset = 5; offset < code.len().to_primitive();) {
-      Instruction i;
+  auto index() -> bool {
+    module_.definitions_ = {};
+    module_.uses_ = {};
+    module_.use_slots_ = {};
+    module_.annotation_uses_ = {};
+    module_.constants_ = {};
+    module_.constants_indexed_ = false;
+    for (auto &i : module_.instructions_) {
+      i.id_operands = {};
+      i.ids = {};
+      i.result = i.type = i.function = i.block = 0;
+      module_.uses_.push(Vec<Use>{});
+      module_.use_slots_.push(Vec<usize>{});
+      module_.annotation_uses_.push(usize(0));
+    }
+    Word function = 0, block = 0, offset = 5;
+    for (const auto handle : module_.order_) {
+      auto &i = module_.instructions_[handle];
+      if (i.erased)
+        continue;
       i.offset = offset;
-      i.count = code[usize(offset)] >> 16;
-      i.op = Op(code[usize(offset)] & 0xffff);
-      if (!i.count || i.count > code.len().to_primitive() - offset)
+      if (i.words.is_empty())
+        return fail(ErrorKind::TruncatedInstruction, offset);
+      i.count = i.words[usize(0)] >> 16;
+      i.op = Op(i.words[usize(0)] & 0xffff);
+      if (!i.count || usize(i.count) != i.words.len())
         return fail(ErrorKind::TruncatedInstruction, offset);
       const auto *info = instruction_info(i.op);
       if (!info || !schema(i.op))
         return fail(ErrorKind::UnknownInstruction, offset);
-      for (Word p = 0; p < i.count; ++p)
-        i.words.push(Word(code[usize(offset + p)]));
       if (info->result != absent_operand) {
         const Word p = info->result + 1;
         if (p >= i.count)
@@ -184,8 +206,7 @@ class ModuleParser {
         if (!i.result || i.result >= module_.bound() ||
             module_.definitions_.get(u32(i.result)).is_some())
           return fail(ErrorKind::InvalidId, offset + p);
-        (void)module_.definitions_.insert(u32(i.result),
-                                          module_.instructions_.len());
+        (void)module_.definitions_.insert(u32(i.result), usize(handle));
       }
       if (info->result_type != absent_operand) {
         const Word p = info->result_type + 1;
@@ -211,17 +232,16 @@ class ModuleParser {
           return fail(ErrorKind::InvalidOperand, offset);
         function = block = 0;
       }
-      module_.order_.push(module_.instructions_.len());
-      module_.instructions_.push(rstd::move(i));
-      module_.uses_.push(Vec<Use>{});
-      module_.use_slots_.push(Vec<usize>{});
-      module_.annotation_uses_.push(usize(0));
-      offset += code[usize(offset)] >> 16;
+      if (i.count > 0xffffffffu - offset)
+        return fail(ErrorKind::Overflow, offset);
+      offset += i.count;
     }
     if (function)
       return fail(ErrorKind::TruncatedInstruction, 0);
-    for (usize handle{}; handle < module_.instructions_.len(); ++handle) {
+    for (const auto handle : module_.order_) {
       auto &i = module_.instructions_[handle];
+      if (i.erased)
+        continue;
       const auto *format = schema(i.op);
       Word cursor = 1;
       if (!operands(i, format->offset, format->count, cursor, 0))
@@ -251,6 +271,28 @@ class ModuleParser {
     }
     return true;
   }
+  auto parse(slice<Word> code) -> bool {
+    if (code.len() < usize(5) || code.len() > usize(0xffffffffu))
+      return fail(ErrorKind::InvalidHeader, 0);
+    for (usize p{}; p < usize(5); ++p)
+      module_.header_[p] = code[p];
+    if (code[usize(0)] != spv::MagicNumber || !module_.bound() ||
+        code[usize(4)] || (module_.version() & 0xff0000ffu) ||
+        module_.version() < 0x10000 || module_.version() > spv::Version)
+      return fail(ErrorKind::InvalidHeader, 0);
+    for (Word offset = 5; offset < code.len().to_primitive();) {
+      Instruction i;
+      const Word count = code[usize(offset)] >> 16;
+      if (!count || count > code.len().to_primitive() - offset)
+        return fail(ErrorKind::TruncatedInstruction, offset);
+      for (Word p = 0; p < count; ++p)
+        i.words.push(Word(code[usize(offset + p)]));
+      module_.order_.push(module_.instructions_.len());
+      module_.instructions_.push(rstd::move(i));
+      offset += count;
+    }
+    return index();
+  }
 
 public:
   auto run(slice<Word> code) -> Result<Module, Error> {
@@ -258,9 +300,22 @@ public:
       return Err(error_);
     return Ok(rstd::move(module_));
   }
+  auto rebuild(Module module, slice<IdReplacement> replacements)
+      -> Result<Module, Error> {
+    module_ = rstd::move(module);
+    for (const auto &replacement : replacements)
+      (void)replacements_.insert(u32(replacement.from), Word(replacement.to));
+    if (!index())
+      return Err(error_);
+    return Ok(rstd::move(module_));
+  }
 };
 } // namespace spirvto
 
+auto Module::rebuild(Module module, slice<IdReplacement> replacements)
+    -> Result<Module, Error> {
+  return ModuleParser().rebuild(rstd::move(module), replacements);
+}
 auto Module::parse(slice<Word> code) -> Result<Module, Error> {
   return ModuleParser().run(code);
 }
@@ -305,6 +360,10 @@ auto Module::uses(Word id) const -> slice<Use> {
 auto Module::has_annotations(Word id) const -> bool {
   const auto index = definition_index(id);
   return index.is_some() && annotation_uses_[*index] != usize(0);
+}
+auto Module::is_annotation(usize handle) const -> bool {
+  const auto *i = instruction(handle);
+  return i && annotation_user(*i);
 }
 void Module::detach_use(usize handle, usize operand) {
   auto &i = instructions_[handle];
@@ -351,6 +410,7 @@ auto Module::replace_all_uses(Word from, Word to) -> Result<bool, Error> {
       }
     target_uses.push(Use(use));
   }
+  ++revision_;
   return Ok(true);
 }
 auto Module::erase(usize handle) -> Result<bool, Error> {
@@ -364,6 +424,7 @@ auto Module::erase(usize handle) -> Result<bool, Error> {
   for (usize p{}; p < i.id_operands.len(); ++p)
     detach_use(handle, p);
   i.erased = true;
+  ++revision_;
   return Ok(true);
 }
 auto Module::constant(Word type, uint64_t bits, Word width)
@@ -453,16 +514,14 @@ auto Module::constant(Word type, uint64_t bits, Word width)
   uses_[*type_index].push(Use{handle, 1});
   added_declarations_.push(usize(handle));
   remember(result, type, literal);
+  ++revision_;
   return Ok(result);
 }
-auto Module::encode_words() const -> Vec<Word> {
-  Vec<Word> output;
-  for (const auto word : header_)
-    output.push(Word(word));
+auto Module::ordered_instructions() const -> Vec<usize> {
+  Vec<usize> output;
   const auto append = [&](usize handle) {
     if (!instructions_[handle].erased)
-      for (const auto word : instructions_[handle].words)
-        output.push(Word(word));
+      output.push(usize(handle));
   };
   bool declarations_added = false;
   for (const auto handle : order_) {
@@ -478,10 +537,46 @@ auto Module::encode_words() const -> Vec<Word> {
       append(declaration);
   return output;
 }
+auto Module::encode_words() const -> Vec<Word> {
+  Vec<Word> output;
+  for (const auto word : header_)
+    output.push(Word(word));
+  for (const auto handle : ordered_instructions())
+    for (const auto word : instructions_[handle].words)
+      output.push(Word(word));
+  return output;
+}
+
 auto Module::encode() const -> Vec<uint8_t> {
   Vec<uint8_t> bytes;
   for (const auto word : encode_words())
     for (Word shift = 0; shift < 32; shift += 8)
       bytes.push(uint8_t(word >> shift));
   return bytes;
+}
+
+auto Module::has_extension(ref<str> name) const -> bool {
+  const auto bytes = name.as_bytes();
+  for (const auto handle : ordered_instructions()) {
+    const auto &i = instructions_[handle];
+    if (i.op != Op::Extension)
+      continue;
+    usize cursor{};
+    bool equal = true;
+    for (Word p = 1; p < i.count && equal; ++p)
+      for (Word shift = 0; shift < 32; shift += 8) {
+        const auto byte = u8((i.value(p) >> shift) & 255);
+        if (byte == u8(0)) {
+          if (cursor == bytes.len())
+            return true;
+          equal = false;
+          break;
+        }
+        if (cursor >= bytes.len() || byte != bytes[cursor++]) {
+          equal = false;
+          break;
+        }
+      }
+  }
+  return false;
 }

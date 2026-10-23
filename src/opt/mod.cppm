@@ -1,26 +1,29 @@
 export module spirvto:opt;
 
 import rstd;
-export import :module;
-import :opt.semantics;
-import :opt.integer;
-import :opt.composite;
+export import :opt.local;
+export import :opt.cfg;
+export import :opt.inlining;
 
 using namespace rstd::prelude;
 
 export namespace spirvto {
-inline constexpr Word optimization_revision = 1;
+inline constexpr Word optimization_revision = 2;
 
-struct OptimizationReport {
-  Word instructions_before = 0;
-  Word instructions_after = 0;
-  Word folded = 0;
-  Word commoned = 0;
-  Word dead = 0;
-  Word integer_folds = 0;
-  Word copies_removed = 0;
-  Word composites_simplified = 0;
+struct OptimizationOptions {
+  bool control_flow = true;
+  bool inline_functions = true;
+  Word max_cleanup_rounds = 8;
+  InlineOptions inlining;
 };
 
-auto optimize(Module &module) -> Result<OptimizationReport, Error>;
+struct OptimizationReport : LocalOptimizationReport {
+  ControlFlowReport control_flow;
+  InlineReport inlining;
+  Word cleanup_rounds = 0;
+  bool cleanup_limit_reached = false;
+};
+
+auto optimize(Module &module, OptimizationOptions options = {})
+    -> Result<OptimizationReport, Error>;
 } // namespace spirvto

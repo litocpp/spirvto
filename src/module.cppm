@@ -52,7 +52,62 @@ struct Instruction {
   bool erased = false;
   auto value(Word position) const -> Word { return words[usize(position)]; }
 };
+struct IdReplacement {
+  Word from = 0, to = 0;
+};
+class InstructionRemap {
+  rstd::collections::BTreeMap<u32, Word> ids_;
+  friend class Module;
+
+public:
+  explicit InstructionRemap(slice<IdReplacement> replacements);
+};
+struct PhiIncoming {
+  Word value = 0, parent = 0;
+};
+struct SwitchCase {
+  uint64_t literal = 0;
+  Word target = 0;
+};
+struct SwitchTargets {
+  Word selector = 0, default_target = 0, width = 0;
+  Vec<SwitchCase> cases;
+};
+struct InstructionData {
+  spv::Op op = spv::Op::Nop;
+  // Operands exclude the binary header and include result type and result ID.
+  Vec<Word> operands;
+  static auto branch(Word target) -> InstructionData;
+  static auto phi(Word type, Word result, slice<PhiIncoming> incoming)
+      -> InstructionData;
+};
+struct Function {
+  Word id = 0;
+  usize instruction{}, end{};
+  Vec<usize> parameters, instructions, calls;
+  Vec<Word> blocks;
+};
+struct BasicBlock {
+  Word id = 0, function = 0, merge = 0, continue_target = 0;
+  usize label{};
+  Option<usize> terminator;
+  Vec<usize> instructions;
+  Vec<Word> predecessors, successors;
+};
+class ControlFlow {
+  Vec<Function> functions_;
+  Vec<BasicBlock> blocks_;
+  rstd::collections::BTreeMap<u32, usize> function_indices_, block_indices_;
+  friend class Module;
+
+public:
+  auto functions() const -> slice<Function> { return functions_.as_slice(); }
+  auto blocks() const -> slice<BasicBlock> { return blocks_.as_slice(); }
+  auto function(Word id) const -> const Function *;
+  auto block(Word id) const -> const BasicBlock *;
+};
 class ModuleParser;
+class ModuleEdit;
 class Module {
   array<Word, 5> header_{};
   Vec<Instruction> instructions_;
@@ -63,8 +118,12 @@ class Module {
   Vec<usize> added_declarations_;
   rstd::collections::BTreeMap<u64, Vec<Word>> constants_;
   bool constants_indexed_ = false;
+  uint64_t revision_ = 0;
   rstd::collections::BTreeMap<u32, usize> definitions_;
   friend class ModuleParser;
+  friend class ModuleEdit;
+  static auto rebuild(Module module, slice<IdReplacement> replacements)
+      -> Result<Module, Error>;
   auto mutable_definition(Word id) -> Instruction *;
   void detach_use(usize handle, usize operand);
 
@@ -83,10 +142,58 @@ public:
   auto definition(Word id) const -> const Instruction *;
   auto uses(Word id) const -> slice<Use>;
   auto has_annotations(Word id) const -> bool;
+  auto is_annotation(usize handle) const -> bool;
+  auto has_extension(ref<str> name) const -> bool;
   auto replace_all_uses(Word from, Word to) -> Result<bool, Error>;
   auto erase(usize handle) -> Result<bool, Error>;
   auto constant(Word type, uint64_t bits, Word width) -> Result<Word, Error>;
+  auto ordered_instructions() const -> Vec<usize>;
+  auto clone_instruction(usize handle,
+                         slice<IdReplacement> replacements = {}) const
+      -> Result<InstructionData, Error>;
+  auto clone_instruction(usize handle,
+                         const InstructionRemap &replacements) const
+      -> Result<InstructionData, Error>;
+  auto phi_incoming(usize handle) const -> Result<Vec<PhiIncoming>, Error>;
+  auto switch_targets(usize handle) const -> Result<SwitchTargets, Error>;
+  // The snapshot owns its values; rebuild it after changing the module.
+  auto control_flow() const -> Result<ControlFlow, Error>;
+  auto edit() -> ModuleEdit;
   auto encode_words() const -> Vec<Word>;
   auto encode() const -> Vec<uint8_t>;
+};
+class ModuleEdit {
+  enum class Kind { Replace, Erase, Insert, Move };
+  struct Edit {
+    Kind kind;
+    usize handle{}, anchor{};
+    InstructionData data;
+  };
+  Module *module_;
+  uint64_t revision_;
+  Word bound_;
+  usize next_handle_;
+  Vec<Edit> edits_;
+  Vec<IdReplacement> replacements_;
+  bool finished_ = false;
+  explicit ModuleEdit(Module &module);
+  friend class Module;
+  auto valid_handle(usize handle) const -> bool;
+
+public:
+  ModuleEdit(const ModuleEdit &) = delete;
+  auto operator=(const ModuleEdit &) -> ModuleEdit & = delete;
+  ModuleEdit(ModuleEdit &&) = default;
+  auto operator=(ModuleEdit &&) -> ModuleEdit & = default;
+  auto next_id() -> Result<Word, Error>;
+  auto replace(usize handle, InstructionData data) -> Result<bool, Error>;
+  auto erase(usize handle) -> Result<bool, Error>;
+  auto insert_before(usize anchor, InstructionData data)
+      -> Result<usize, Error>;
+  auto move_before(usize handle, usize anchor) -> Result<bool, Error>;
+  // Replacements are simultaneous; the last mapping for each source wins.
+  auto replace_all_uses(Word from, Word to) -> Result<bool, Error>;
+  // Failure leaves the module unchanged; edits can only be committed once.
+  auto commit() -> Result<bool, Error>;
 };
 } // namespace spirvto

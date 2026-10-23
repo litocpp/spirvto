@@ -12,6 +12,13 @@ using spirvto::Word;
 using spirvto::words;
 using namespace spirvto::spv;
 
+static auto local_optimize(Module &module) {
+  spirvto::OptimizationOptions options;
+  options.control_flow = false;
+  options.inline_functions = false;
+  return spirvto::optimize(module, options);
+}
+
 struct OptModule {
   Builder builder;
   Id void_type;
@@ -206,7 +213,7 @@ TEST(SpirvOpt, IntegerFoldingRespectsEveryWidth) {
     source.store(type, builder.result(Section::Functions, Op::ShiftLeftLogical,
                                       type, maximum, one));
     auto module = source.finish();
-    auto optimized = spirvto::optimize(module);
+    auto optimized = local_optimize(module);
     ASSERT_TRUE(optimized.is_ok());
     auto outputs = stores(module);
     ASSERT_EQ(outputs.len(), usize(4));
@@ -232,7 +239,7 @@ TEST(SpirvOpt, SignedDivisionAndRemaindersAvoidHostOverflow) {
       source.store(type, builder.result(Section::Functions, opcode, type,
                                         negative_seven, three));
     auto module = source.finish();
-    ASSERT_TRUE(spirvto::optimize(module).is_ok());
+    ASSERT_TRUE(local_optimize(module).is_ok());
     auto outputs = stores(module);
     ASSERT_EQ(outputs.len(), usize(3));
     EXPECT_EQ(bits(module, outputs[usize(0)]), mask - 1);
@@ -261,7 +268,7 @@ TEST(SpirvOpt, KeepsUndefinedDivisionAndOvershifts) {
     source.store(type, divide_zero);
     source.store(type, overshift);
     auto module = source.finish();
-    ASSERT_TRUE(spirvto::optimize(module).is_ok());
+    ASSERT_TRUE(local_optimize(module).is_ok());
     EXPECT_EQ(stores(module), words(overflow, divide_zero, overshift));
     EXPECT_EQ(count(module, Op::SDiv), 2u);
     EXPECT_EQ(count(module, Op::ShiftLeftLogical), 1u);
@@ -280,7 +287,7 @@ TEST(SpirvOpt, ArithmeticShiftSignExtendsAtTheDeclaredWidth) {
                  builder.result(Section::Functions, Op::ShiftRightArithmetic,
                                 type, negative_four, one));
     auto module = source.finish();
-    ASSERT_TRUE(spirvto::optimize(module).is_ok());
+    ASSERT_TRUE(local_optimize(module).is_ok());
     auto outputs = stores(module);
     ASSERT_EQ(outputs.len(), usize(1));
     EXPECT_EQ(bits(module, outputs[usize(0)]), mask - 1);
@@ -299,7 +306,7 @@ TEST(SpirvOpt, SpecializationDefaultsAreNotOrdinaryConstants) {
       builder.result(Section::Functions, Op::IAdd, type, x, parameter);
   source.store(type, result);
   auto module = source.finish();
-  ASSERT_TRUE(spirvto::optimize(module).is_ok());
+  ASSERT_TRUE(local_optimize(module).is_ok());
   EXPECT_EQ(stores(module), words(result));
   EXPECT_EQ(count(module, Op::SpecConstant), 1u);
   EXPECT_EQ(count(module, Op::IAdd), 1u);
@@ -324,7 +331,7 @@ TEST(SpirvOpt, ReplacesCopyChainsWithoutRewritingLiterals) {
   auto literal = builder.constant(type, second.value, 32);
   source.store(type, literal);
   auto module = source.finish();
-  ASSERT_TRUE(spirvto::optimize(module).is_ok());
+  ASSERT_TRUE(local_optimize(module).is_ok());
   EXPECT_EQ(stores(module), words(value, literal));
   EXPECT_EQ(bits(module, literal.value), uint64_t(second.value));
   EXPECT_EQ(count(module, Op::CopyObject), 0u);
@@ -351,7 +358,7 @@ TEST(SpirvOpt, EliminatesOnlyWithinTheSameBlock) {
   auto third = builder.result(Section::Functions, Op::IAdd, type, x, y);
   source.store(type, third);
   auto module = source.finish();
-  auto optimized = spirvto::optimize(module);
+  auto optimized = local_optimize(module);
   ASSERT_TRUE(optimized.is_ok());
   EXPECT_EQ(count(module, Op::IAdd), 2u);
   EXPECT_EQ(stores(module), words(first, first, third));
@@ -385,7 +392,7 @@ TEST(SpirvOpt, UpdatesForwardPhiUsesWhenRemovingBackedgeCopies) {
   source.store(type, phi);
   auto module = source.finish();
   ASSERT_EQ(module.uses(copy.value).len(), usize(1));
-  ASSERT_TRUE(spirvto::optimize(module).is_ok());
+  ASSERT_TRUE(local_optimize(module).is_ok());
   EXPECT_EQ(module.definition(copy.value), nullptr);
   const auto *remaining = module.definition(phi.value);
   ASSERT_NE(remaining, nullptr);
@@ -417,7 +424,7 @@ TEST(SpirvOpt, CompositeExtractionPreservesElementTypes) {
   source.store(type, builder.result(Section::Functions, Op::CompositeExtract,
                                     type, constant_pair, 0u));
   auto module = source.finish();
-  ASSERT_TRUE(spirvto::optimize(module).is_ok());
+  ASSERT_TRUE(local_optimize(module).is_ok());
   EXPECT_EQ(stores(module), words(y, seven));
   EXPECT_EQ(count(module, Op::CompositeExtract), 0u);
   EXPECT_EQ(count(module, Op::CompositeConstruct), 0u);
@@ -434,7 +441,7 @@ TEST(SpirvOpt, CompositeExtractionPreservesElementTypes) {
                                  floating, composite, 0u);
   malformed.store(floating, wrong_type);
   auto untyped = malformed.finish();
-  ASSERT_TRUE(spirvto::optimize(untyped).is_ok());
+  ASSERT_TRUE(local_optimize(untyped).is_ok());
   EXPECT_EQ(stores(untyped), words(wrong_type));
   EXPECT_EQ(count(untyped, Op::CompositeExtract), 1u);
 }
@@ -461,7 +468,7 @@ TEST(SpirvOpt, HandlesMixedVectorConstructionAndIdentityShuffle) {
   source.store(vector_type, identity);
   source.store(vector_type, reordered);
   auto module = source.finish();
-  ASSERT_TRUE(spirvto::optimize(module).is_ok());
+  ASSERT_TRUE(local_optimize(module).is_ok());
   EXPECT_EQ(stores(module), words(x, y, mixed, reordered));
   EXPECT_EQ(count(module, Op::CompositeExtract), 0u);
   EXPECT_EQ(count(module, Op::VectorShuffle), 1u);
@@ -486,7 +493,7 @@ TEST(SpirvOpt, RetainsDecorationsAndFloatingPointArithmetic) {
   source.store(floating, first);
   source.store(floating, second);
   auto module = source.finish();
-  ASSERT_TRUE(spirvto::optimize(module).is_ok());
+  ASSERT_TRUE(local_optimize(module).is_ok());
   EXPECT_EQ(stores(module), words(copy, first, second));
   EXPECT_EQ(count(module, Op::Decorate), 2u);
   EXPECT_EQ(count(module, Op::CopyObject), 1u);
@@ -523,7 +530,7 @@ TEST(SpirvOpt, PreservesEffectsAndTheirReferencedValues) {
                builder.constant(type, 0, 32));
   builder.emit(Section::Functions, Op::FunctionEnd);
   auto module = builder.finish_module().unwrap();
-  ASSERT_TRUE(spirvto::optimize(module).is_ok());
+  ASSERT_TRUE(local_optimize(module).is_ok());
   EXPECT_EQ(module.definition(dead.value), nullptr);
   EXPECT_NE(module.definition(used.value), nullptr);
   EXPECT_EQ(count(module, Op::Load), 2u);
@@ -576,7 +583,7 @@ TEST(SpirvOpt, PreservesAmdMetadataAndIsIdempotent) {
   for (const auto &instruction : module.instructions())
     if (instruction.op == Op::ExecutionMode)
       initial_modes = instruction.words.clone();
-  ASSERT_TRUE(spirvto::optimize(module).is_ok());
+  ASSERT_TRUE(local_optimize(module).is_ok());
   EXPECT_EQ(module.generator(), 0xffffu);
   EXPECT_NE(module.definition(attribute.value), nullptr);
   EXPECT_EQ(count(module, Op::ExtInstImport), 1u);
@@ -588,7 +595,7 @@ TEST(SpirvOpt, PreservesAmdMetadataAndIsIdempotent) {
     if (!instruction.erased && instruction.op == Op::ExecutionMode)
       EXPECT_EQ(instruction.words, initial_modes);
   auto first = module.encode_words();
-  auto second = spirvto::optimize(module);
+  auto second = local_optimize(module);
   ASSERT_TRUE(second.is_ok());
   EXPECT_EQ(module.encode_words(), first);
   EXPECT_EQ(second->folded, 0u);
