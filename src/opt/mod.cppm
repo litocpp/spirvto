@@ -10,7 +10,7 @@ export import :opt.phi;
 using namespace rstd::prelude;
 
 export namespace spirvto {
-inline constexpr Word optimization_revision = 4;
+inline constexpr Word optimization_revision = 5;
 
 struct OptimizationOptions {
   bool control_flow = true;

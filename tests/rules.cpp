@@ -105,6 +105,21 @@ static auto integer_oracle(const Module &module, Word id, uint32_t input,
   case Op::CopyObject:
   case Op::Bitcast:
     return integer_oracle(module, instruction->value(3), input, depth + 1);
+  case Op::IAdd:
+    return integer_oracle(module, instruction->value(3), input, depth + 1) +
+           integer_oracle(module, instruction->value(4), input, depth + 1);
+  case Op::UDiv:
+    return integer_oracle(module, instruction->value(3), input, depth + 1) /
+           integer_oracle(module, instruction->value(4), input, depth + 1);
+  case Op::UMod:
+    return integer_oracle(module, instruction->value(3), input, depth + 1) %
+           integer_oracle(module, instruction->value(4), input, depth + 1);
+  case Op::BitwiseAnd:
+    return integer_oracle(module, instruction->value(3), input, depth + 1) &
+           integer_oracle(module, instruction->value(4), input, depth + 1);
+  case Op::ShiftRightLogical:
+    return integer_oracle(module, instruction->value(3), input, depth + 1) >>
+           integer_oracle(module, instruction->value(4), input, depth + 1);
   case Op::IMul:
     return integer_oracle(module, instruction->value(3), input, depth + 1) *
            integer_oracle(module, instruction->value(4), input, depth + 1);
@@ -381,4 +396,100 @@ TEST(SpirvRules, ShuffleAndExtractKeepUndefOutOfBoundsAndThreeInputs) {
             undefined.value);
   EXPECT_EQ(module.definition(out_of_bounds.value)->op,
             Op::VectorExtractDynamic);
+}
+
+TEST(SpirvRules, AlignedOffsetsSeparateQuotientsAndRemainders) {
+  for (bool sign : array<bool, 2>{false, true}) {
+    RulesModule source;
+    auto &b = source.builder;
+    auto type = b.integer(32, sign);
+    auto input = source.input(type);
+    auto c = [&](Word n) { return b.constant(type, n, 32); };
+    auto bounded = b.result(Section::Functions, Op::UMod, type, input, c(16));
+    auto shifted =
+        b.result(Section::Functions, Op::ShiftLeftLogical, type, bounded, c(4));
+    auto masked =
+        b.result(Section::Functions, Op::BitwiseAnd, type, c(15), input);
+    for (auto base : array<Id, 3>{bounded, shifted, masked})
+      for (Word divisor : array<Word, 3>{2u, 4u, 16u}) {
+        auto sum = b.result(Section::Functions, Op::IAdd, type, c(32), base);
+        for (auto op : array<Op, 2>{Op::UDiv, Op::UMod})
+          source.store(type,
+                       b.result(Section::Functions, op, type, sum, c(divisor)));
+      }
+    auto wrapped =
+        b.result(Section::Functions, Op::IAdd, type, input, c(0xfffffff0u));
+    source.store(type,
+                 b.result(Section::Functions, Op::UMod, type, wrapped, c(16)));
+    auto module = source.finish();
+    auto before = Module::parse(module.encode_words()).unwrap();
+    auto originals = rule_stores(before);
+    auto report = optimize_rules(module).unwrap();
+    EXPECT_GT(report.integers_rewritten, 0u);
+    auto values = rule_stores(module);
+    ASSERT_EQ(values.len(), originals.len());
+    for (Word bits :
+         array<Word, 12>{0u, 1u, 15u, 16u, 255u, 256u, 0x7fffffffu, 0x80000000u,
+                         0xffffffe0u, 0xfffffff0u, 0xfffffff8u, 0xffffffffu})
+      for (usize i{}; i < values.len(); ++i)
+        EXPECT_EQ(integer_oracle(module, values[i], bits),
+                  integer_oracle(before, originals[i], bits));
+    for (Word bits = 0; bits < 512; ++bits)
+      for (usize i{}; i < values.len(); ++i)
+        EXPECT_EQ(integer_oracle(module, values[i], bits),
+                  integer_oracle(before, originals[i], bits));
+    for (usize i{}; i + usize(1) < values.len(); i += usize(2)) {
+      auto quotient = module.definition(values[i]);
+      ASSERT_NE(quotient, nullptr);
+      EXPECT_EQ(quotient->op, Op::IAdd);
+    }
+    EXPECT_FALSE(optimize_rules(module).unwrap().integers_rewritten);
+    EXPECT_TRUE(Module::parse(module.encode_words()).is_ok());
+  }
+}
+
+TEST(SpirvRules, IntegerOffsetsPreserveWrapAndUnsupportedForms) {
+  RulesModule source;
+  auto &b = source.builder;
+  auto type = b.integer(32);
+  auto input = source.input(type);
+  auto c = [&](Word n) { return b.constant(type, n, 32); };
+  auto bounded = b.result(Section::Functions, Op::UMod, type, input, c(32));
+  auto large_shift =
+      b.result(Section::Functions, Op::ShiftLeftLogical, type, input, c(31));
+  for (auto base : array<Id, 3>{input, large_shift, bounded}) {
+    auto sum =
+        b.result(Section::Functions, Op::IAdd, type, base, c(0xfffffff0u));
+    source.store(type, b.result(Section::Functions, Op::UDiv, type, sum, c(2)));
+  }
+  auto sum = b.result(Section::Functions, Op::IAdd, type, bounded, c(16));
+  source.store(type, b.result(Section::Functions, Op::UDiv, type, sum, c(7)));
+  auto odd = b.result(Section::Functions, Op::IAdd, type, bounded, c(3));
+  source.store(type, b.result(Section::Functions, Op::UDiv, type, odd, c(2)));
+  auto decorated = b.result(Section::Functions, Op::UDiv, type, sum, c(2));
+  b.emit(Section::Annotations, Op::Decorate, decorated,
+         Decoration::RelaxedPrecision);
+  source.store(type, decorated);
+  for (Word width : array<Word, 2>{16u, 64u}) {
+    auto other_type = b.integer(width);
+    auto other = source.input(other_type);
+    auto sixteen = b.constant(other_type, 16, width);
+    auto two = b.constant(other_type, 2, width);
+    auto value =
+        b.result(Section::Functions, Op::IAdd, other_type, other, sixteen);
+    source.store(other_type, b.result(Section::Functions, Op::UDiv, other_type,
+                                      value, two));
+  }
+  auto module = source.finish();
+  auto before = Module::parse(module.encode_words()).unwrap();
+  auto originals = rule_stores(before);
+  EXPECT_EQ(optimize_rules(module).unwrap().integers_rewritten, 0u);
+  auto values = rule_stores(module);
+  for (usize i{}; i < usize(5); ++i) {
+    EXPECT_EQ(module.definition(values[i])->op, Op::UDiv);
+    for (Word bits :
+         array<Word, 6>{0u, 15u, 16u, 31u, 0xfffffff8u, 0xffffffffu})
+      EXPECT_EQ(integer_oracle(module, values[i], bits),
+                integer_oracle(before, originals[i], bits));
+  }
 }

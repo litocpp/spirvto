@@ -38,12 +38,13 @@ auto rewrite_simple(Module &module) -> Result<RewriteReport, Error> {
     if (rewritten.is_some())
       rewrites.push(Rewrite{handle, rstd::move(*rewritten)});
   }
-  if (rewrites.is_empty())
-    return Ok(report);
-  auto edit = module.edit();
-  for (auto &rewrite : rewrites)
-    rstd_try(edit.replace(rewrite.handle, rstd::move(rewrite.data)));
-  rstd_try(edit.commit());
+  if (!rewrites.is_empty()) {
+    auto edit = module.edit();
+    for (auto &rewrite : rewrites)
+      rstd_try(edit.replace(rewrite.handle, rstd::move(rewrite.data)));
+    rstd_try(edit.commit());
+  }
+  report.integers += rstd_try(rewrite_integer_offsets(module));
   return Ok(report);
 }
 } // namespace spirvto

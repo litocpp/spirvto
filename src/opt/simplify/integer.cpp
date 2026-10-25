@@ -277,4 +277,113 @@ auto rewrite_integer(Module &module, const Instruction &instruction)
   }
   return Ok(None());
 }
+static auto unsigned_upper_bound(const Module &module, Word id, Word &budget,
+                                 Word depth = 0) -> uint64_t {
+  constexpr uint64_t maximum = 0xffffffffu;
+  if (!budget || depth >= 8)
+    return maximum;
+  --budget;
+  auto *i = module.definition(id);
+  if (!i || !can_rewrite_result(module, id))
+    return maximum;
+  auto shape = integer_shape(module, i->type);
+  if (shape.is_none() || shape->boolean || shape->width != 32)
+    return maximum;
+  if (auto value = integer_value(module, id))
+    return value->bits;
+  if (i->count != 5)
+    return maximum;
+  auto right = integer_value(module, i->value(4));
+  if (right.is_some()) {
+    auto c = right->bits;
+    if (i->op == Op::UMod && c)
+      return c - 1;
+    if (i->op == Op::BitwiseAnd)
+      return c;
+    if (i->op == Op::UDiv && c)
+      return unsigned_upper_bound(module, i->value(3), budget, depth + 1) / c;
+    if (i->op == Op::ShiftRightLogical && c < 32)
+      return unsigned_upper_bound(module, i->value(3), budget, depth + 1) >> c;
+    if (i->op == Op::ShiftLeftLogical && c < 32) {
+      auto bound = unsigned_upper_bound(module, i->value(3), budget, depth + 1);
+      return bound <= (maximum >> c) ? bound << c : maximum;
+    }
+  }
+  if (i->op != Op::IAdd && i->op != Op::IMul && i->op != Op::BitwiseAnd)
+    return maximum;
+  auto a = unsigned_upper_bound(module, i->value(3), budget, depth + 1);
+  auto b = unsigned_upper_bound(module, i->value(4), budget, depth + 1);
+  if (i->op == Op::BitwiseAnd)
+    return a < b ? a : b;
+  auto bound = i->op == Op::IAdd ? a + b : a * b;
+  return bound <= maximum ? bound : maximum;
+}
+
+auto rewrite_integer_offsets(Module &module) -> Result<Word, Error> {
+  struct Offset {
+    usize handle;
+    Op op;
+    Word type, result, input, divisor, offset;
+  };
+  Vec<Offset> offsets;
+  for (auto handle : module.ordered_instructions()) {
+    auto *i = module.instruction(handle);
+    if (!i || i->erased || !i->function || !i->block || i->count != 5 ||
+        (i->op != Op::UDiv && i->op != Op::UMod) ||
+        !can_rewrite_result(module, i->result))
+      continue;
+    auto shape = integer_shape(module, i->type);
+    auto divisor = integer_value(module, i->value(4));
+    if (shape.is_none() || shape->boolean || shape->width != 32 ||
+        divisor.is_none() || divisor->type != i->type || divisor->bits <= 1 ||
+        (divisor->bits & (divisor->bits - 1)))
+      continue;
+    auto *add = module.definition(i->value(3));
+    if (!add || add->op != Op::IAdd || add->count != 5 ||
+        add->type != i->type || !can_rewrite_result(module, add->result))
+      continue;
+    for (Word position = 3; position <= 4; ++position) {
+      auto c = integer_value(module, add->value(position));
+      auto *input = module.definition(add->value(7 - position));
+      if (c.is_none() || c->type != i->type || !c->bits ||
+          c->bits % divisor->bits || !input || input->type != i->type ||
+          input->op == Op::Undef)
+        continue;
+      Word budget = 64;
+      if (i->op == Op::UDiv &&
+          unsigned_upper_bound(module, input->result, budget) >
+              0xffffffffu - c->bits)
+        continue;
+      // Dividing a wrapped sum cannot move the offset outside the quotient.
+      // Power-of-two remainders are unchanged even when the sum wraps.
+      Offset candidate{handle,        i->op,       i->type, i->result,
+                       input->result, i->value(4), 0};
+      if (candidate.op == Op::UDiv)
+        candidate.offset = rstd_try(
+            module.constant(candidate.type, c->bits / divisor->bits, 32));
+      offsets.push(rstd::move(candidate));
+      break;
+    }
+  }
+  if (offsets.is_empty())
+    return Ok(Word(0));
+  auto edit = module.edit();
+  for (const auto &offset : offsets) {
+    if (offset.op == Op::UMod) {
+      rstd_try(edit.replace(offset.handle,
+                            {Op::UMod, words(offset.type, offset.result,
+                                             offset.input, offset.divisor)}));
+      continue;
+    }
+    auto quotient = rstd_try(edit.next_id());
+    rstd_try(edit.insert_before(
+        offset.handle, {Op::UDiv, words(offset.type, quotient, offset.input,
+                                        offset.divisor)}));
+    rstd_try(edit.replace(offset.handle,
+                          {Op::IAdd, words(offset.type, offset.result, quotient,
+                                           offset.offset)}));
+  }
+  rstd_try(edit.commit());
+  return Ok(Word(offsets.len().to_primitive()));
+}
 } // namespace spirvto
