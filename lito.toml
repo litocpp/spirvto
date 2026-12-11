@@ -1,6 +1,7 @@
 [package]
 name = "spirvto"
 version = "0.1.2"
+authors = ["hypengw <hypengwip@gmail.com>"]
 license = "MIT OR Apache-2.0"
 
 [lib]

@@ -1,3 +1,12 @@
+<release version="0.1.2" date="2026-12-12">
+  <description>
+    <ul>
+      <li>Report entry-point counts, execution modes, and interpolation qualifiers in Reflection.</li>
+      <li>Expose descriptor array dimensions and image type metadata.</li>
+      <li>Reject duplicate MatrixStride decorations.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.1" date="2026-10-20">
   <description>
     <ul>
