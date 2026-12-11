@@ -72,10 +72,20 @@ TEST(Reflection, TracksResourcesThroughCalls) {
       << static_cast<unsigned>(result.unwrap_err().kind);
   auto r = result.unwrap();
   EXPECT_EQ(r.execution_model, spirvto::spv::ExecutionModel::Fragment);
+  EXPECT_EQ(r.entry_point_count, 1u);
+  ASSERT_EQ(r.execution_modes.len(), usize(1));
+  EXPECT_EQ(r.execution_modes[usize(0)],
+            spirvto::spv::ExecutionMode::OriginUpperLeft);
   ASSERT_EQ(r.bindings.len(), usize(2));
   for (const auto &b : r.bindings) {
     EXPECT_EQ(b.type, spirvto::DescriptorType::CombinedImageSampler);
     EXPECT_EQ(b.accessed, b.binding == 1);
+    EXPECT_TRUE(b.array_dimensions.is_empty());
+    ASSERT_TRUE(b.image.is_some());
+    EXPECT_EQ(b.image->dimension, spirvto::spv::Dim::_2D);
+    EXPECT_FALSE(b.image->arrayed);
+    EXPECT_EQ(b.image->sampled_type.scalar_kind, spirvto::ScalarKind::Float);
+    EXPECT_EQ(b.image->sampled_type.scalar_width, 32u);
   }
   ASSERT_EQ(r.push_constants.len(), usize(1));
   EXPECT_EQ(r.push_constants[usize(0)].size, 16u);

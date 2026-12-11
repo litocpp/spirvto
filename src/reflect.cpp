@@ -159,6 +159,26 @@ class Reflector {
       fail(ErrorKind::UnsupportedType, n->offset);
     return result;
   }
+  auto image_type(const Instruction &image) -> Option<ImageType> {
+    if (image.op != Op::TypeImage) {
+      fail(ErrorKind::UnsupportedType, image.offset);
+      return None();
+    }
+    const Word sampled_id = value(image, 2);
+    const auto *sampled = get(sampled_id);
+    if (!sampled)
+      return None();
+    return Some(ImageType{
+        .dimension = static_cast<spv::Dim>(value(image, 3)),
+        .depth = value(image, 4),
+        .arrayed = value(image, 5) != 0,
+        .multisampled = value(image, 6) != 0,
+        .sampled = value(image, 7),
+        .format = static_cast<spv::ImageFormat>(value(image, 8)),
+        .sampled_type =
+            sampled->op == Op::TypeVoid ? NumericType{} : numeric(sampled_id),
+    });
+  }
   auto block(Word id, Word owner, Word member, Word depth = 0)
       -> BlockVariable {
     BlockVariable out;
@@ -252,6 +272,9 @@ class Reflector {
     out.component =
         decoration(owner, Decoration::Component, member).unwrap_or(0);
     out.built_in = decoration(owner, Decoration::BuiltIn, member).is_some();
+    out.flat = decoration(owner, Decoration::Flat, member).is_some();
+    out.no_perspective =
+        decoration(owner, Decoration::NoPerspective, member).is_some();
     if (depth > 64) {
       fail(ErrorKind::RecursiveType, 0);
       return out;
@@ -284,8 +307,13 @@ class Reflector {
       }
       if (i.op == Op::Decorate || i.op == Op::MemberDecorate) {
         const Word index = i.op == Op::Decorate ? 2 : 3;
-        decorations.push({value(i, 1), index == 2 ? 0xffffffffu : value(i, 2),
-                          value(i, index),
+        const Word target = value(i, 1);
+        const Word member = index == 2 ? 0xffffffffu : value(i, 2);
+        const Word kind = value(i, index);
+        if (kind == Word(Decoration::MatrixStride) &&
+            decoration(target, Decoration::MatrixStride, member).is_some())
+          return fail(ErrorKind::InvalidOperand, i.offset);
+        decorations.push({target, member, kind,
                           i.count > index + 1 ? value(i, index + 1) : 0});
       }
       if (i.op == Op::GroupDecorate || i.op == Op::GroupMemberDecorate ||
@@ -306,21 +334,24 @@ public:
     Word interfaces = 0;
     for (const auto &i : instructions)
       if (!i.erased && i.op == Op::EntryPoint) {
+        ++out.entry_point_count;
+        if (entry)
+          continue;
         Word cursor = 3;
         auto text = string(i, cursor);
         if (requested.is_empty() || text.as_str() == requested) {
           entry = &i;
           interfaces = cursor;
           out.entry_point = rstd::move(text);
-          break;
         }
       }
     if (!entry)
       return Err(Error{ErrorKind::MissingEntryPoint, 0});
+    const Word entry_function = value(*entry, 2);
     out.execution_model = static_cast<spv::ExecutionModel>(value(*entry, 1));
     Vec<Word> pending;
     BTreeMap<u32, bool> used;
-    pending.push(value(*entry, 2));
+    pending.push(Word(entry_function));
     for (usize p{}; p < pending.len(); ++p) {
       Word id = pending[p];
       if (used.get(u32(id)).is_some())
@@ -354,8 +385,13 @@ public:
       else
         out.outputs.push(rstd::move(variable));
     }
-    for (const auto &n : instructions)
-      if (!n.erased && n.op == Op::Variable && !n.function) {
+    for (const auto &n : instructions) {
+      if (n.erased)
+        continue;
+      if ((n.op == Op::ExecutionMode || n.op == Op::ExecutionModeId) &&
+          value(n, 1) == entry_function)
+        out.execution_modes.push(static_cast<spv::ExecutionMode>(value(n, 2)));
+      if (n.op == Op::Variable && !n.function) {
         auto storage = static_cast<spv::StorageClass>(value(n, 3));
         if (storage != spv::StorageClass::UniformConstant &&
             storage != spv::StorageClass::Uniform &&
@@ -384,7 +420,9 @@ public:
         auto t = get(id);
         Word array_depth = 0;
         while (t && t->op == Op::TypeArray && array_depth++ < 64) {
-          b.count = multiply(b.count, constant(value(*t, 3)));
+          const Word length = constant(value(*t, 3));
+          b.array_dimensions.push(Word(length));
+          b.count = multiply(b.count, length);
           id = value(*t, 2);
           t = get(id);
         }
@@ -395,12 +433,18 @@ public:
         case Op::TypeSampler:
           b.type = DescriptorType::Sampler;
           break;
-        case Op::TypeSampledImage:
+        case Op::TypeSampledImage: {
           b.type = DescriptorType::CombinedImageSampler;
+          if (const auto *image = get(value(*t, 2)))
+            b.image = image_type(*image);
           break;
+        }
         case Op::TypeImage: {
-          auto dim = static_cast<spv::Dim>(value(*t, 3));
-          Word sampled = value(*t, 7);
+          b.image = image_type(*t);
+          if (!b.image)
+            return Err(error);
+          const auto dim = b.image->dimension;
+          const Word sampled = b.image->sampled;
           if (dim == spv::Dim::SubpassData)
             b.type = DescriptorType::InputAttachment;
           else if (sampled != 1 && sampled != 2)
@@ -432,6 +476,7 @@ public:
         }
         out.bindings.push(rstd::move(b));
       }
+    }
     if (failed)
       return Err(error);
     return Ok(rstd::move(out));

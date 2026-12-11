@@ -46,6 +46,15 @@ struct BlockVariable {
   Vec<Word> array_strides;
   Vec<BlockVariable> members;
 };
+struct ImageType {
+  spv::Dim dimension{};
+  Word depth = 0;
+  bool arrayed = false;
+  bool multisampled = false;
+  Word sampled = 0;
+  spv::ImageFormat format = spv::ImageFormat::Unknown;
+  NumericType sampled_type;
+};
 struct DescriptorBinding {
   String name;
   String type_name;
@@ -56,6 +65,8 @@ struct DescriptorBinding {
   DescriptorType type = DescriptorType::Sampler;
   bool accessed = false;
   BlockVariable block;
+  Vec<Word> array_dimensions;
+  Option<ImageType> image;
 };
 struct InterfaceVariable {
   String name;
@@ -65,6 +76,8 @@ struct InterfaceVariable {
   NumericType numeric;
   Vec<Word> array_dimensions;
   Vec<InterfaceVariable> members;
+  bool flat = false;
+  bool no_perspective = false;
 };
 struct Reflection {
   String entry_point;
@@ -73,6 +86,8 @@ struct Reflection {
   Vec<BlockVariable> push_constants;
   Vec<InterfaceVariable> inputs;
   Vec<InterfaceVariable> outputs;
+  Word entry_point_count = 0;
+  Vec<spv::ExecutionMode> execution_modes;
 };
 auto reflect(const Module &module, ref<str> entry_point)
     -> Result<Reflection, Error>;
